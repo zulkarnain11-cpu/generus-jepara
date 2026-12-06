@@ -2505,9 +2505,12 @@
           const resGuru = await supabaseClient.from("guru_pengajar").select("*").order("created_at", { ascending: true });
           if (!resGuru.error && Array.isArray(resGuru.data)) {
             dbStore.guru_pengajar = resGuru.data;
+          } else if (resGuru.error) {
+            console.warn("Gagal memuat tabel guru_pengajar:", resGuru.error.message);
           }
         } catch (e) {}
         mergeGuruPengajarCache();
+        await resolveGuruImageUrls();
         if (resAnn.data) dbStore.pengumuman = resAnn.data;
         if (resLog.data) dbStore.log_aktivitas = resLog.data;
         if (resSysCfg && resSysCfg.data) applySystemSettingsObject(resSysCfg.data);
@@ -2536,6 +2539,91 @@
         cache[kelompokId] = Array.isArray(list) ? list : [];
         localStorage.setItem(GURU_DETAIL_STORAGE_KEY, JSON.stringify(cache));
       } catch (e) {}
+    }
+
+    function extractStoragePathFromUrl(rawUrl) {
+      const str = String(rawUrl || "").trim();
+      const match = str.match(/\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^?]+)/i);
+      if (match && match[1]) {
+        const fullPath = decodeURIComponent(match[1]);
+        const bucketPrefix = `${APP_CONFIG.STORAGE_BUCKET}/`;
+        if (fullPath.startsWith(bucketPrefix)) {
+          return fullPath.slice(bucketPrefix.length);
+        }
+        const slashIdx = fullPath.indexOf("/");
+        if (slashIdx > 0) {
+          return fullPath.slice(slashIdx + 1);
+        }
+      }
+      return "";
+    }
+
+    function getGuruDisplayPhotoUrl(guru) {
+      if (!guru) return "";
+      return guru.resolved_foto_url || guru.foto_url || "";
+    }
+
+    async function resolveSingleGuruPhotoUrl(guru) {
+      if (!guru) return "";
+      const rawUrl = String(guru.foto_url || "").trim();
+      if (!rawUrl) return "";
+      if (rawUrl.startsWith("data:image/") || rawUrl.startsWith("blob:")) {
+        guru.resolved_foto_url = rawUrl;
+        return rawUrl;
+      }
+      if (!isLiveSupabase || !supabaseClient) {
+        return rawUrl;
+      }
+      const storagePath = extractStoragePathFromUrl(rawUrl);
+      if (!storagePath) {
+        return rawUrl;
+      }
+      try {
+        const { data, error } = await supabaseClient.storage
+          .from(APP_CONFIG.STORAGE_BUCKET)
+          .createSignedUrl(storagePath, 60 * 60 * 24 * 7);
+        if (!error && data?.signedUrl) {
+          guru.resolved_foto_url = data.signedUrl;
+          return data.signedUrl;
+        }
+      } catch (e) {}
+
+      try {
+        const { data: blobData, error: dlErr } = await supabaseClient.storage
+          .from(APP_CONFIG.STORAGE_BUCKET)
+          .download(storagePath);
+        if (!dlErr && blobData) {
+          const objUrl = URL.createObjectURL(blobData);
+          guru.resolved_foto_url = objUrl;
+          return objUrl;
+        }
+      } catch (e) {}
+
+      return rawUrl;
+    }
+
+    async function resolveGuruImageUrls() {
+      const list = Array.isArray(dbStore.guru_pengajar) ? dbStore.guru_pengajar : [];
+      await Promise.all(list.map(g => resolveSingleGuruPhotoUrl(g)));
+    }
+
+    async function handleGuruImgError(imgEl, guruId) {
+      if (!imgEl) return;
+      const guru = dbStore.guru_pengajar.find(g => g.id === guruId);
+      if (guru && !imgEl.dataset.retried) {
+        imgEl.dataset.retried = "1";
+        guru.resolved_foto_url = "";
+        const freshUrl = await resolveSingleGuruPhotoUrl(guru);
+        if (freshUrl && freshUrl !== imgEl.src) {
+          imgEl.src = freshUrl;
+          return;
+        }
+      }
+      imgEl.onerror = null;
+      const parent = imgEl.parentElement;
+      if (parent) {
+        parent.textContent = getUserInitials(guru?.nama_guru || "GP");
+      }
     }
 
     function mergeGuruPengajarCache() {
@@ -2619,7 +2707,8 @@
 
     function openGuruPhotoPreviewModal(guruId) {
       const guru = dbStore.guru_pengajar.find(g => g.id === guruId);
-      if (!guru || !guru.foto_url) return;
+      const displayUrl = getGuruDisplayPhotoUrl(guru);
+      if (!guru || !displayUrl) return;
       const kelName = getKelompokName(guru.kelompok_id);
       const desaName = getKelompokDesa(guru.kelompok_id);
       openModal(
@@ -2627,7 +2716,9 @@
         `
           <div class="space-y-3">
             <div class="rounded-2xl overflow-hidden bg-slate-900 border border-slate-200 flex items-center justify-center max-h-[60vh]">
-              <img src="${escapeHTML(guru.foto_url)}" alt="${escapeHTML(guru.nama_guru)}" class="max-h-[60vh] w-auto object-contain" />
+              <img src="${escapeHTML(displayUrl)}" alt="${escapeHTML(guru.nama_guru)}"
+                onerror="handleGuruImgError(this, '${guru.id}')"
+                class="max-h-[60vh] w-auto object-contain" />
             </div>
             <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-1 text-xs">
               <div class="font-extrabold text-slate-900 text-sm">${escapeHTML(guru.nama_guru)}</div>
@@ -2651,7 +2742,7 @@
       appState.pendingGuruPhotoBlob = null;
       appState.pendingGuruPhotoRemove = false;
 
-      const initialPhoto = item?.foto_url || "";
+      const initialPhoto = getGuruDisplayPhotoUrl(item);
       const initialName = item?.nama_guru || "GP";
 
       openModal(
@@ -2765,24 +2856,27 @@
 
       const existingItem = editId ? dbStore.guru_pengajar.find(g => g.id === editId) : null;
       let finalFotoUrl = existingItem?.foto_url || "";
+      let resolvedPreviewUrl = existingItem?.resolved_foto_url || finalFotoUrl;
 
       if (appState.pendingGuruPhotoRemove) {
         finalFotoUrl = "";
+        resolvedPreviewUrl = "";
       } else if (appState.pendingGuruPhotoDataUrl) {
         finalFotoUrl = appState.pendingGuruPhotoDataUrl;
+        resolvedPreviewUrl = appState.pendingGuruPhotoDataUrl;
         if (isLiveSupabase && supabaseClient && appState.pendingGuruPhotoBlob) {
-          try {
-            const path = `${uid}/guru_${Date.now()}.jpg`;
-            const up = await supabaseClient.storage
-              .from(APP_CONFIG.STORAGE_BUCKET)
-              .upload(path, appState.pendingGuruPhotoBlob, { contentType: "image/jpeg", upsert: true });
-            if (!up.error) {
-              const pub = supabaseClient.storage.from(APP_CONFIG.STORAGE_BUCKET).getPublicUrl(path);
-              if (pub?.data?.publicUrl) {
-                finalFotoUrl = pub.data.publicUrl;
-              }
+          const path = `${uid}/guru_${Date.now()}.jpg`;
+          const up = await supabaseClient.storage
+            .from(APP_CONFIG.STORAGE_BUCKET)
+            .upload(path, appState.pendingGuruPhotoBlob, { contentType: "image/jpeg", upsert: true });
+          if (up.error) {
+            showToast("Peringatan upload storage: " + up.error.message + " (menggunakan cadangan foto).", "warning");
+          } else {
+            const pub = supabaseClient.storage.from(APP_CONFIG.STORAGE_BUCKET).getPublicUrl(path);
+            if (pub?.data?.publicUrl) {
+              finalFotoUrl = pub.data.publicUrl;
             }
-          } catch (err) {}
+          }
         }
       }
 
@@ -2797,17 +2891,20 @@
         created_at: existingItem?.created_at || new Date().toISOString()
       };
 
-      if (editId) {
-        const idx = dbStore.guru_pengajar.findIndex(g => g.id === editId);
-        if (idx >= 0) dbStore.guru_pengajar[idx] = { ...dbStore.guru_pengajar[idx], ...payload };
-      } else {
-        dbStore.guru_pengajar.push(payload);
+      if (isLiveSupabase && supabaseClient) {
+        const res = await resilientSupabaseMutation("guru_pengajar", "upsert", payload, null, { onConflict: "id" });
+        if (res.error) {
+          showToast("Gagal menyimpan data guru ke server: " + res.error.message, "error");
+          return;
+        }
       }
 
-      if (isLiveSupabase && supabaseClient) {
-        try {
-          await resilientSupabaseMutation("guru_pengajar", "upsert", payload, null, { onConflict: "id" });
-        } catch (err) {}
+      const localEntry = { ...payload, resolved_foto_url: resolvedPreviewUrl };
+      if (editId) {
+        const idx = dbStore.guru_pengajar.findIndex(g => g.id === editId);
+        if (idx >= 0) dbStore.guru_pengajar[idx] = { ...dbStore.guru_pengajar[idx], ...localEntry };
+      } else {
+        dbStore.guru_pengajar.push(localEntry);
       }
 
       await syncGroupGuruNamesToProfile(uid);
@@ -3879,13 +3976,14 @@
               <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
                 ${myGurus.map(g => {
                   const isMT = String(g.kategori || "").includes("MT");
+                  const photoUrl = getGuruDisplayPhotoUrl(g);
                   return `
                     <div class="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 hover:bg-white transition flex flex-col justify-between gap-3">
                       <div class="flex items-start gap-3">
-                        <div ${g.foto_url ? `onclick="openGuruPhotoPreviewModal('${g.id}')" title="Klik untuk memperbesar foto"` : ""}
-                          class="w-14 h-14 rounded-2xl overflow-hidden bg-emerald-800 text-white font-extrabold text-base flex items-center justify-center shrink-0 border border-emerald-700 ${g.foto_url ? 'cursor-pointer hover:opacity-90' : ''}">
-                          ${g.foto_url
-                            ? `<img src="${escapeHTML(g.foto_url)}" alt="${escapeHTML(g.nama_guru)}" class="w-full h-full object-cover" />`
+                        <div ${photoUrl ? `onclick="openGuruPhotoPreviewModal('${g.id}')" title="Klik untuk memperbesar foto"` : ""}
+                          class="w-14 h-14 rounded-2xl overflow-hidden bg-emerald-800 text-white font-extrabold text-base flex items-center justify-center shrink-0 border border-emerald-700 ${photoUrl ? 'cursor-pointer hover:opacity-90' : ''}">
+                          ${photoUrl
+                            ? `<img src="${escapeHTML(photoUrl)}" alt="${escapeHTML(g.nama_guru)}" onerror="handleGuruImgError(this, '${g.id}')" class="w-full h-full object-cover" />`
                             : escapeHTML(getUserInitials(g.nama_guru))}
                         </div>
                         <div class="min-w-0 flex-1">
@@ -7788,12 +7886,13 @@
                   const isMT = String(g.kategori || "").includes("MT");
                   const kelName = getKelompokName(g.kelompok_id);
                   const desaName = getKelompokDesa(g.kelompok_id);
+                  const photoUrl = getGuruDisplayPhotoUrl(g);
                   return `
                     <div class="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 hover:bg-white transition flex items-start gap-3">
-                      <div ${g.foto_url ? `onclick="openGuruPhotoPreviewModal('${g.id}')" title="Klik untuk memperbesar foto"` : ""}
-                        class="w-16 h-16 rounded-2xl overflow-hidden bg-emerald-800 text-white font-extrabold text-base flex items-center justify-center shrink-0 border border-emerald-700 ${g.foto_url ? 'cursor-pointer hover:opacity-90' : ''}">
-                        ${g.foto_url
-                          ? `<img src="${escapeHTML(g.foto_url)}" alt="${escapeHTML(g.nama_guru)}" class="w-full h-full object-cover" />`
+                      <div ${photoUrl ? `onclick="openGuruPhotoPreviewModal('${g.id}')" title="Klik untuk memperbesar foto"` : ""}
+                        class="w-16 h-16 rounded-2xl overflow-hidden bg-emerald-800 text-white font-extrabold text-base flex items-center justify-center shrink-0 border border-emerald-700 ${photoUrl ? 'cursor-pointer hover:opacity-90' : ''}">
+                        ${photoUrl
+                          ? `<img src="${escapeHTML(photoUrl)}" alt="${escapeHTML(g.nama_guru)}" onerror="handleGuruImgError(this, '${g.id}')" class="w-full h-full object-cover" />`
                           : escapeHTML(getUserInitials(g.nama_guru))}
                       </div>
                       <div class="min-w-0 flex-1 space-y-1">
