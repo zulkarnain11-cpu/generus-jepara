@@ -54,6 +54,9 @@
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <!-- SheetJS (XLSX) untuk Impor & Ekspor Excel -->
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <!-- Library Generator QR Code & Scanner Kamera untuk Event Generus Daerah -->
+  <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 
   <style>
     body {
@@ -1755,7 +1758,9 @@
           created_at: `${wibNow.year}-${String(wibNow.month).padStart(2, "0")}-01T07:30:00+07:00`
         }
       ],
-      log_aktivitas: []
+      log_aktivitas: [],
+event_daerah: [],
+      event_absensi: []
     };
 
     const appState = {
@@ -1821,7 +1826,15 @@
       adminGuruSearch: "",
       pendingGuruPhotoDataUrl: null,
       pendingGuruPhotoBlob: null,
-      pendingGuruPhotoRemove: false
+      pendingGuruPhotoRemove: false,
+adminEventSubTab: "absensi",
+      adminSelectedEventId: "",
+      adminEventCardDesa: "ALL",
+      adminEventCardKelompok: "ALL",
+      adminEventCardRombel: "ALL",
+      adminEventCardSearch: "",
+      adminEventAbsensiSearch: "",
+      adminEventScannerActive: false
     };
 
     try {
@@ -2463,6 +2476,7 @@
     }
 
     async function syncAllFromSupabase() {
+      if (typeof syncEventQRFromSupabase === "function") { syncEventQRFromSupabase().then(() => { if (appState.activeTab === "event_qr") renderApp(); }); }
       if (!isLiveSupabase || !supabaseClient) return;
       try {
         const [
@@ -3552,6 +3566,7 @@
             { id: "dashboard", icon: "📊", shortLabel: "Daerah", label: "📊 Dashboard Daerah" },
             { id: "akun", icon: "👥", shortLabel: "Akun", label: "👥 Kelola Akun", badge: pendingAccountsCount },
             { id: "generus", icon: "🎓", shortLabel: "Generus", label: "🎓 Data Generus" },
+            { id: "event_qr", icon: "🎪", shortLabel: "Event QR", label: "🎪 Event & Absensi QR" },
             { id: "periksa", icon: "📝", shortLabel: "Periksa", label: "📝 Periksa Laporan" },
             { id: "rekap", icon: "📈", shortLabel: "Rekap", label: "📈 Rekap Gabungan" },
             { id: "pengumuman", icon: "📢", shortLabel: "Info", label: "📢 Pengumuman & Pengaturan" }
@@ -3571,7 +3586,7 @@
         if (appState.activeTab === "dashboard") tabContent = renderAdminDashboard();
         else if (appState.activeTab === "akun") tabContent = renderAdminAkunTab();
         else if (appState.activeTab === "generus") tabContent = renderAdminGenerusTab();
-        else if (appState.activeTab === "periksa") tabContent = renderAdminPeriksaTab();
+                else if (appState.activeTab === "event_qr") tabContent = renderAdminEventQRTab();else if (appState.activeTab === "periksa") tabContent = renderAdminPeriksaTab();
         else if (appState.activeTab === "rekap") tabContent = renderAdminRekapTab();
         else if (appState.activeTab === "pengumuman") tabContent = renderAdminPengumumanTab();
       } else {
@@ -8922,6 +8937,1181 @@
     initBrandingIconsAndManifest();
     renderApp();
     restoreSupabaseSession();
+  
+    // ============================================================================
+    // MODUL ADMIN: EVENT DAERAH, KARTU GENERUS BER-QR CODE & ABSENSI QR
+    // ============================================================================
+    var EVENT_QR_STORAGE_KEY = "digenara_event_qr_v1";
+    var html5QrScannerInstance = null;
+
+    function getEventQRStorageKey() {
+      return typeof EVENT_QR_STORAGE_KEY === "string" ? EVENT_QR_STORAGE_KEY : "digenara_event_qr_v1";
+    }
+
+    function loadEventQRFromLocalCache() {
+      try {
+        const raw = localStorage.getItem(getEventQRStorageKey());
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed?.event_daerah)) {
+          dbStore.event_daerah = parsed.event_daerah;
+        }
+        if (Array.isArray(parsed?.event_absensi)) {
+          dbStore.event_absensi = parsed.event_absensi;
+        }
+      } catch (e) {}
+    }
+
+    function saveEventQRToLocalCache() {
+      try {
+        localStorage.setItem(
+          getEventQRStorageKey(),
+          JSON.stringify({
+            event_daerah: dbStore.event_daerah || [],
+            event_absensi: dbStore.event_absensi || []
+          })
+        );
+      } catch (e) {}
+    }
+
+    async function syncEventQRFromSupabase() {
+      loadEventQRFromLocalCache();
+      if (typeof isLiveSupabase === "undefined" || !isLiveSupabase || typeof supabaseClient === "undefined" || !supabaseClient) return;
+      try {
+        const [resEv, resAbs] = await Promise.all([
+          supabaseClient.from("event_daerah").select("*").order("tanggal", { ascending: false }),
+          supabaseClient.from("event_absensi").select("*").order("waktu_scan", { ascending: false })
+        ]);
+        if (!resEv.error && Array.isArray(resEv.data)) {
+          dbStore.event_daerah = resEv.data;
+        }
+        if (!resAbs.error && Array.isArray(resAbs.data)) {
+          dbStore.event_absensi = resAbs.data;
+        }
+        saveEventQRToLocalCache();
+      } catch (e) {}
+    }
+
+    // Muat cache event lokal saat script dijalankan
+    loadEventQRFromLocalCache();
+
+    // Helper aman untuk daftar Desa & format teks
+    function getSafeDesaOptionsList() {
+      if (typeof DESA_OPTIONS !== "undefined" && Array.isArray(DESA_OPTIONS) && DESA_OPTIONS.length > 0) {
+        return DESA_OPTIONS;
+      }
+      const set = new Set(
+        (dbStore.profiles || [])
+          .filter(p => p && p.role === "user" && p.desa)
+          .map(p => String(p.desa).trim())
+      );
+      return Array.from(set).sort();
+    }
+
+    function safeEscEvent(str) {
+      if (typeof escapeHTML === "function") return escapeHTML(str);
+      return String(str == null ? "" : str)
+        .replace(/&/g, "&")
+        .replace(/</g, "<")
+        .replace(/>/g, ">")
+        .replace(/"/g, """);
+    }
+
+    function safeFmtDateEvent(val) {
+      if (typeof formatTanggalID === "function") return formatTanggalID(val);
+      return String(val || "-");
+    }
+
+    function safeFmtDateTimeEvent(val) {
+      if (typeof formatDateTimeWIB === "function") return formatDateTimeWIB(val);
+      try {
+        return new Date(val).toLocaleString("id-ID", { timeZone: "Asia/Jakarta" });
+      } catch (e) {
+        return String(val || "-");
+      }
+    }
+
+    function safeGenUUIDEvent() {
+      if (typeof generateUUID === "function") return generateUUID();
+      if (window.crypto && typeof window.crypto.randomUUID === "function") return window.crypto.randomUUID();
+      return "ev-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+    }
+
+    function safeRenderLogoEvent(cls) {
+      if (typeof renderPPGLogoSVG === "function") return renderPPGLogoSVG(cls);
+      return `<div class="${cls} rounded-full bg-amber-400 text-emerald-950 font-extrabold flex items-center justify-center text-xs shrink-0">PPG</div>`;
+    }
+
+    // Format Kode QR Unik (1 Generus = 1 QR Code Permanen berdasarkan ID Peserta)
+    function buildGenerusQRValue(pesertaId) {
+      return `DIGENARA-GEN:${pesertaId}`;
+    }
+
+    function parseGenerusIdFromQRText(rawText) {
+      const clean = String(rawText || "").trim();
+      if (!clean) return "";
+      if (clean.startsWith("DIGENARA-GEN:")) {
+        return clean.slice("DIGENARA-GEN:".length).trim();
+      }
+      return clean;
+    }
+
+    // Ambil seluruh Generus Aktif Se-Daerah Jepara
+    function getAllActiveDaerahGenerus() {
+      const activeGroupIds = new Set(
+        (dbStore.profiles || [])
+          .filter(p => p && p.role === "user" && (typeof isAccountActiveStatus === "function" ? isAccountActiveStatus(p.status_akun) : p.status_akun === "aktif"))
+          .map(p => p.id)
+      );
+      return (dbStore.peserta || [])
+        .filter(p => p && p.aktif && activeGroupIds.has(p.kelompok_id))
+        .sort(
+          (a, b) =>
+            String(getKelompokDesa(a.kelompok_id) || "").localeCompare(String(getKelompokDesa(b.kelompok_id) || "")) ||
+            String(getKelompokName(a.kelompok_id) || "").localeCompare(String(getKelompokName(b.kelompok_id) || "")) ||
+            String(a.nama_peserta || "").localeCompare(String(b.nama_peserta || ""))
+        );
+    }
+
+    function getFilteredGenerusForCards() {
+      const allGen = getAllActiveDaerahGenerus();
+      const q = String(appState.adminEventCardSearch || "").trim().toLowerCase();
+      return allGen.filter(p => {
+        const desa = getKelompokDesa(p.kelompok_id);
+        const rombelName = getRombelName(p.rombel_id);
+        const matchDesa = (appState.adminEventCardDesa || "ALL") === "ALL" || desa === appState.adminEventCardDesa;
+        const matchKel = (appState.adminEventCardKelompok || "ALL") === "ALL" || p.kelompok_id === appState.adminEventCardKelompok;
+        const matchRombel = (appState.adminEventCardRombel || "ALL") === "ALL" || rombelName === appState.adminEventCardRombel;
+        const matchQ =
+          !q ||
+          String(p.nama_peserta || "").toLowerCase().includes(q) ||
+          String(getKelompokName(p.kelompok_id) || "").toLowerCase().includes(q) ||
+          String(rombelName || "").toLowerCase().includes(q);
+        return matchDesa && matchKel && matchRombel && matchQ;
+      });
+    }
+
+    // Render Canvas QR Code setelah DOM tampil
+    function hydrateGenerusQRCodesInDOM() {
+      setTimeout(() => {
+        if (typeof window.QRCode !== "function") return;
+        const slots = document.querySelectorAll("[data-gen-qr-id]");
+        slots.forEach(el => {
+          if (el.dataset.rendered === "1") return;
+          const pesertaId = el.getAttribute("data-gen-qr-id");
+          const sizePx = parseInt(el.getAttribute("data-qr-size") || "96", 10);
+          if (!pesertaId) return;
+          el.innerHTML = "";
+          try {
+            new QRCode(el, {
+              text: buildGenerusQRValue(pesertaId),
+              width: sizePx,
+              height: sizePx,
+              colorDark: "#064e3b",
+              colorLight: "#ffffff",
+              correctLevel: QRCode.CorrectLevel.M
+            });
+            el.dataset.rendered = "1";
+          } catch (err) {}
+        });
+      }, 40);
+    }
+
+    function stopEventQRScanner(silent = true) {
+      appState.adminEventScannerActive = false;
+      if (html5QrScannerInstance) {
+        try {
+          html5QrScannerInstance.stop().then(() => {
+            try { html5QrScannerInstance.clear(); } catch (e) {}
+            html5QrScannerInstance = null;
+          }).catch(() => {
+            html5QrScannerInstance = null;
+          });
+        } catch (e) {
+          html5QrScannerInstance = null;
+        }
+      }
+      if (!silent) renderApp();
+    }
+
+    function startEventQRScanner() {
+      if (!appState.adminSelectedEventId) {
+        showToast("Pilih atau buat Event Daerah terlebih dahulu.", "warning");
+        return;
+      }
+      if (typeof window.Html5Qrcode !== "function") {
+        showToast("Library kamera QR belum siap. Periksa koneksi internet atau gunakan kolom Input Cepat.", "error");
+        return;
+      }
+      appState.adminEventScannerActive = true;
+      renderApp();
+
+      setTimeout(() => {
+        const readerEl = document.getElementById("eventQrCameraReader");
+        if (!readerEl) return;
+        try {
+          html5QrScannerInstance = new Html5Qrcode("eventQrCameraReader");
+          let lastScannedCode = "";
+          let lastScannedAt = 0;
+
+          html5QrScannerInstance
+            .start(
+              { facingMode: "environment" },
+              { fps: 10, qrbox: { width: 220, height: 220 } },
+              (decodedText) => {
+                const now = Date.now();
+                if (decodedText === lastScannedCode && now - lastScannedAt < 2500) {
+                  return;
+                }
+                lastScannedCode = decodedText;
+                lastScannedAt = now;
+                recordEventAttendanceByCode(decodedText, "Scan QR Kamera");
+              },
+              () => {}
+            )
+            .catch((err) => {
+              appState.adminEventScannerActive = false;
+              showToast("Tidak dapat membuka kamera: " + (err?.message || "Izin kamera ditolak"), "error");
+              renderApp();
+            });
+        } catch (e) {
+          appState.adminEventScannerActive = false;
+          renderApp();
+        }
+      }, 120);
+    }
+
+    function switchAdminEventSubTab(subTab) {
+      if (subTab !== "absensi" && appState.adminEventScannerActive) {
+        stopEventQRScanner(true);
+      }
+      appState.adminEventSubTab = subTab;
+      renderApp();
+      if (subTab === "kartu") {
+        hydrateGenerusQRCodesInDOM();
+      }
+    }
+
+    // ============================================================================
+    // RENDER HALAMAN UTAMA EVENT & ABSENSI QR (ADMIN DAERAH)
+    // ============================================================================
+    function renderAdminEventQRTab() {
+      if (!Array.isArray(dbStore.event_daerah)) dbStore.event_daerah = [];
+      if (!Array.isArray(dbStore.event_absensi)) dbStore.event_absensi = [];
+
+      const allGenerus = getAllActiveDaerahGenerus();
+      const events = [...dbStore.event_daerah].sort((a, b) => String(b.tanggal || "").localeCompare(String(a.tanggal || "")));
+
+      if (!appState.adminSelectedEventId || !events.some(e => e.id === appState.adminSelectedEventId)) {
+        appState.adminSelectedEventId = events[0]?.id || "";
+      }
+
+      const activeEvent = events.find(e => e.id === appState.adminSelectedEventId) || null;
+      const subTab = appState.adminEventSubTab || "absensi";
+
+      if (subTab === "kartu") {
+        hydrateGenerusQRCodesInDOM();
+      }
+
+      return `
+        <div class="space-y-5">
+          <!-- Header & Sub-Navigasi -->
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div class="flex flex-wrap items-center gap-2">
+                <h2 class="text-xl sm:text-2xl font-extrabold text-slate-900">Event Daerah & Absensi Kartu QR Generus</h2>
+                <span class="px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-extrabold">
+                  🔗 Sinkron Data Generus (${allGenerus.length})
+                </span>
+              </div>
+              <p class="text-xs sm:text-sm text-slate-500 mt-0.5">
+                Kelola kegiatan Generus se-Daerah Jepara, cetak Kartu Generus ber-QR Code, dan scan kehadiran peserta
+              </p>
+            </div>
+            <button type="button" onclick="openEventDaerahFormModal()"
+              class="px-4 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs sm:text-sm shadow-sm flex items-center gap-1.5">
+              <span>+</span><span>Buat Event Daerah Baru</span>
+            </button>
+          </div>
+
+          <!-- Switcher 3 Sub-Halaman -->
+          <div class="bg-white p-1.5 rounded-2xl border border-slate-200 grid grid-cols-3 gap-1.5 shadow-sm">
+            <button type="button" onclick="switchAdminEventSubTab('absensi')"
+              class="py-2.5 px-3 rounded-xl font-extrabold text-xs sm:text-sm transition flex items-center justify-center gap-1.5 ${
+                subTab === "absensi" ? "bg-emerald-700 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
+              }">
+              <span>📷</span><span>Absensi QR Event</span>
+            </button>
+            <button type="button" onclick="switchAdminEventSubTab('kartu')"
+              class="py-2.5 px-3 rounded-xl font-extrabold text-xs sm:text-sm transition flex items-center justify-center gap-1.5 ${
+                subTab === "kartu" ? "bg-emerald-700 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
+              }">
+              <span>🪪</span><span>Kartu Generus QR (${allGenerus.length})</span>
+            </button>
+            <button type="button" onclick="switchAdminEventSubTab('daftar_event')"
+              class="py-2.5 px-3 rounded-xl font-extrabold text-xs sm:text-sm transition flex items-center justify-center gap-1.5 ${
+                subTab === "daftar_event" ? "bg-emerald-700 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
+              }">
+              <span>📅</span><span>Daftar Event (${events.length})</span>
+            </button>
+          </div>
+
+          ${subTab === "absensi"
+            ? renderEventAbsensiSubTab(events, activeEvent, allGenerus)
+            : subTab === "kartu"
+            ? renderEventKartuGenerusSubTab(allGenerus)
+            : renderEventDaftarSubTab(events, allGenerus)}
+        </div>
+      `;
+    }
+
+    // ----------------------------------------------------------------------------
+    // SUB-TAB 1: ABSENSI KEGIATAN EVENT DENGAN SCAN QR & INPUT CEPAT
+    // ----------------------------------------------------------------------------
+    function renderEventAbsensiSubTab(events, activeEvent, allGenerus) {
+      if (events.length === 0) {
+        return `
+          <div class="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-3 shadow-sm">
+            <div class="text-4xl">🎪</div>
+            <h3 class="font-extrabold text-slate-900 text-base sm:text-lg">Belum Ada Event / Kegiatan Daerah</h3>
+            <p class="text-xs sm:text-sm text-slate-500 max-w-md mx-auto">
+              Buat event kegiatan Generus se-Daerah Jepara terlebih dahulu untuk mulai melakukan absensi menggunakan Kartu QR Code Generus.
+            </p>
+            <button type="button" onclick="openEventDaerahFormModal()"
+              class="px-5 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-bold shadow-sm">
+              + Buat Event Pertama
+            </button>
+          </div>
+        `;
+      }
+
+      const targetGenerus = getTargetGenerusForEvent(activeEvent, allGenerus);
+      const eventLogs = dbStore.event_absensi
+        .filter(a => a.event_id === activeEvent.id)
+        .sort((a, b) => String(b.waktu_scan || "").localeCompare(String(a.waktu_scan || "")));
+
+      const presentIds = new Set(eventLogs.map(a => a.peserta_id));
+      const hadirCount = targetGenerus.filter(g => presentIds.has(g.id)).length;
+      const belumCount = Math.max(0, targetGenerus.length - hadirCount);
+      const pctHadir = targetGenerus.length > 0 ? Math.round((hadirCount / targetGenerus.length) * 100) : 0;
+
+      const q = String(appState.adminEventAbsensiSearch || "").trim().toLowerCase();
+      const filteredLogs = eventLogs.filter(log => {
+        if (!q) return true;
+        return (
+          String(log.nama_peserta || "").toLowerCase().includes(q) ||
+          String(log.nama_kelompok || "").toLowerCase().includes(q) ||
+          String(log.nama_desa || "").toLowerCase().includes(q)
+        );
+      });
+
+      const desaList = getSafeDesaOptionsList();
+      const desaBreakdown = desaList.map(desa => {
+        const inDesa = targetGenerus.filter(g => getKelompokDesa(g.kelompok_id) === desa);
+        const hDesa = inDesa.filter(g => presentIds.has(g.id)).length;
+        return { desa, total: inDesa.length, hadir: hDesa };
+      });
+
+      return `
+        <div class="space-y-5">
+          <!-- Pemilih Event Aktif -->
+          <div class="bg-white p-4 rounded-2xl border border-slate-200 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+            <div class="flex flex-wrap items-center gap-2.5 flex-1 min-w-[240px]">
+              <span class="text-xs font-bold text-slate-600">Pilih Event:</span>
+              <select onchange="stopEventQRScanner(true); appState.adminSelectedEventId=this.value; renderApp();"
+                class="flex-1 sm:flex-initial px-3.5 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm font-extrabold bg-white text-emerald-950">
+                ${events.map(ev => `<option value="${safeEscEvent(ev.id)}" ${activeEvent.id === ev.id ? "selected" : ""}>${safeEscEvent(ev.nama_event)} (${safeFmtDateEvent(ev.tanggal)})</option>`).join("")}
+              </select>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" onclick="exportEventAbsensiExcel('${safeEscEvent(activeEvent.id)}')"
+                class="px-3.5 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold">
+                📤 Ekspor Excel
+              </button>
+              <button type="button" onclick="printEventAbsensiPDF('${safeEscEvent(activeEvent.id)}')"
+                class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold">
+                🖨 Cetak Daftar Hadir
+              </button>
+            </div>
+          </div>
+
+          <!-- Info Event & Ringkasan Statistik -->
+          <div class="bg-gradient-to-r from-emerald-900 to-emerald-800 text-white rounded-2xl p-4 sm:p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
+            <div class="space-y-1">
+              <div class="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[11px] font-extrabold">
+                ${safeEscEvent(activeEvent.status || "Aktif")} • Target: ${safeEscEvent(activeEvent.target_label || "Semua Generus Se-Daerah")}
+              </div>
+              <h3 class="text-lg sm:text-xl font-extrabold">${safeEscEvent(activeEvent.nama_event)}</h3>
+              <div class="text-xs text-emerald-100">
+                📅 ${safeFmtDateEvent(activeEvent.tanggal)} • ⏰ ${safeEscEvent(activeEvent.waktu_mulai || "08:00 WIB")} • 📍 ${safeEscEvent(activeEvent.lokasi || "Daerah Jepara")}
+              </div>
+            </div>
+            <div class="grid grid-cols-3 gap-2.5 text-center">
+              <div class="px-3.5 py-2 rounded-xl bg-white/10 border border-white/15">
+                <div class="text-[11px] text-emerald-200 font-bold">Hadir</div>
+                <div class="text-xl font-extrabold text-amber-300">${hadirCount}</div>
+              </div>
+              <div class="px-3.5 py-2 rounded-xl bg-white/10 border border-white/15">
+                <div class="text-[11px] text-emerald-200 font-bold">Belum</div>
+                <div class="text-xl font-extrabold text-white">${belumCount}</div>
+              </div>
+              <div class="px-3.5 py-2 rounded-xl bg-white/10 border border-white/15">
+                <div class="text-[11px] text-emerald-200 font-bold">Persentase</div>
+                <div class="text-xl font-extrabold text-emerald-300">${pctHadir}%</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Rekap Kehadiran Per Desa -->
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            ${desaBreakdown.map(d => `
+              <div class="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between">
+                <div>
+                  <div class="text-xs font-extrabold text-emerald-900">${safeEscEvent(d.desa)}</div>
+                  <div class="text-[11px] text-slate-500 mt-0.5">${d.hadir} dari ${d.total} generus</div>
+                </div>
+                <div class="text-base font-extrabold text-slate-900">
+                  ${d.total > 0 ? Math.round((d.hadir / d.total) * 100) : 0}%
+                </div>
+              </div>
+            `).join("")}
+          </div>
+
+          <!-- Area Scan QR Kamera & Input Cepat / Scanner USB -->
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <!-- Kiri: Kamera Scanner QR -->
+            <div class="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-3">
+              <div class="flex items-center justify-between">
+                <h4 class="font-extrabold text-slate-900 text-sm">📷 Scan QR Code via Kamera</h4>
+                ${appState.adminEventScannerActive
+                  ? `<button type="button" onclick="stopEventQRScanner(false)" class="px-3 py-1 rounded-xl bg-rose-600 text-white text-xs font-bold">⏹ Matikan Kamera</button>`
+                  : `<button type="button" onclick="startEventQRScanner()" class="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold">▶ Aktifkan Kamera</button>`}
+              </div>
+
+              ${appState.adminEventScannerActive ? `
+                <div id="eventQrCameraReader" class="w-full rounded-2xl overflow-hidden border border-emerald-300 bg-slate-950"></div>
+                <p class="text-[11px] text-emerald-800 font-semibold text-center">
+                  Arahkan QR Code pada Kartu Generus ke dalam kotak kamera di atas.
+                </p>
+              ` : `
+                <div onclick="startEventQRScanner()" class="p-6 rounded-2xl bg-slate-50 border-2 border-dashed border-slate-300 hover:border-emerald-500 cursor-pointer text-center space-y-2 transition">
+                  <div class="text-3xl">📱</div>
+                  <div class="text-xs font-extrabold text-slate-800">Klik untuk Membuka Kamera Scan QR</div>
+                  <p class="text-[11px] text-slate-500">Mendukung kamera HP maupun webcam laptop untuk absensi cepat.</p>
+                </div>
+              `}
+            </div>
+
+            <!-- Kanan: Input Scanner Barcode USB / Pencarian Nama Generus Manual -->
+            <div class="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+              <div>
+                <h4 class="font-extrabold text-slate-900 text-sm">⌨️ Scan Barcode USB / Input Manual Kehadiran</h4>
+                <p class="text-xs text-slate-500 mt-0.5">
+                  Arahkan scanner QR USB ke kolom kode di bawah, atau cari nama generus untuk absen manual
+                </p>
+              </div>
+
+              <form onsubmit="handleManualQRCodeSubmit(event)" class="flex gap-2">
+                <input id="manualQrCodeInput" type="text"
+                  placeholder="Scan kode QR (DIGENARA-GEN:...) atau ketik ID..."
+                  class="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm font-mono focus:ring-2 focus:ring-emerald-500 outline-none" />
+                <button type="submit" class="px-4 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs sm:text-sm shrink-0">
+                  ✓ Catat Hadir
+                </button>
+              </form>
+
+              <div class="pt-3 border-t border-slate-100 space-y-2">
+                <label class="block text-xs font-bold text-slate-700">Absen Manual Berdasarkan Nama Generus:</label>
+                <div class="flex flex-col sm:flex-row gap-2">
+                  <select id="manualSelectGenerusId" class="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white font-semibold">
+                    <option value="">-- Pilih Nama Generus (${targetGenerus.length} peserta) --</option>
+                    ${targetGenerus.map(g => {
+                      const already = presentIds.has(g.id);
+                      return `<option value="${safeEscEvent(g.id)}">${already ? "✅ " : ""}${safeEscEvent(g.nama_peserta)} — ${safeEscEvent(getKelompokName(g.kelompok_id))} (${safeEscEvent(getKelompokDesa(g.kelompok_id))})</option>`;
+                    }).join("")}
+                  </select>
+                  <button type="button" onclick="submitManualDropdownGenerus()"
+                    class="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs sm:text-sm shrink-0">
+                    + Hadirkan
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tabel Daftar Generus yang Sudah Hadir -->
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-4 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div class="font-extrabold text-sm text-slate-900">
+                ✅ Daftar Kehadiran Tercatat (${eventLogs.length} Generus)
+              </div>
+              <input type="text" value="${safeEscEvent(appState.adminEventAbsensiSearch || "")}"
+                oninput="appState.adminEventAbsensiSearch=this.value; renderApp();"
+                placeholder="Cari peserta hadir..."
+                class="px-3 py-1.5 rounded-xl border border-slate-300 text-xs w-full sm:w-64" />
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse text-xs sm:text-sm">
+                <thead>
+                  <tr class="bg-slate-100 text-slate-700 border-b border-slate-200">
+                    <th class="p-3 w-12">No</th>
+                    <th class="p-3">Waktu Hadir (WIB)</th>
+                    <th class="p-3">Nama Generus</th>
+                    <th class="p-3">Desa</th>
+                    <th class="p-3">Kelompok</th>
+                    <th class="p-3">Kelas</th>
+                    <th class="p-3 text-center">Metode</th>
+                    <th class="p-3 text-center">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${filteredLogs.length === 0 ? `
+                    <tr><td colspan="8" class="p-8 text-center text-slate-400">Belum ada peserta yang melakukan scan QR / absen pada event ini.</td></tr>
+                  ` : filteredLogs.map((log, i) => `
+                    <tr class="hover:bg-slate-50">
+                      <td class="p-3 font-bold text-slate-400">${i + 1}</td>
+                      <td class="p-3 font-mono text-xs font-bold text-emerald-800 whitespace-nowrap">${safeFmtDateTimeEvent(log.waktu_scan)}</td>
+                      <td class="p-3 font-extrabold text-slate-900">${safeEscEvent(log.nama_peserta)}</td>
+                      <td class="p-3 text-xs font-semibold text-slate-600">${safeEscEvent(log.nama_desa || "-")}</td>
+                      <td class="p-3 font-semibold text-slate-800">${safeEscEvent(log.nama_kelompok || "-")}</td>
+                      <td class="p-3 text-xs text-emerald-800 font-bold">${safeEscEvent(log.nama_rombel || "-")}</td>
+                      <td class="p-3 text-center">
+                        <span class="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px] font-bold">
+                          ${safeEscEvent(log.metode || "Scan QR")}
+                        </span>
+                      </td>
+                      <td class="p-3 text-center">
+                        <button type="button" onclick="deleteEventAbsensiLog('${safeEscEvent(log.id)}')"
+                          class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold">
+                          Batal
+                        </button>
+                      </td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // ----------------------------------------------------------------------------
+    // SUB-TAB 2: KARTU GENERUS BER-QR CODE (1 GENERUS = 1 QR CODE DARI DATA DAERAH)
+    // ----------------------------------------------------------------------------
+    function renderEventKartuGenerusSubTab(allGenerus) {
+      const activeGroups = (dbStore.profiles || []).filter(p => p && p.role === "user" && (typeof isAccountActiveStatus === "function" ? isAccountActiveStatus(p.status_akun) : p.status_akun === "aktif"));
+      const uniqueRombelNames = Array.from(new Set((dbStore.rombel || []).map(r => r.nama_rombel))).sort();
+      const filteredList = getFilteredGenerusForCards();
+      const desaList = getSafeDesaOptionsList();
+
+      return `
+        <div class="space-y-4">
+          <!-- Filter & Tombol Cetak Massal Kartu -->
+          <div class="bg-white p-4 rounded-2xl border border-slate-200 space-y-3 shadow-sm">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-xs sm:text-sm text-slate-600">
+                Menampilkan <strong>${filteredList.length}</strong> dari <strong>${allGenerus.length}</strong> Kartu Generus Se-Daerah Jepara (1 Generus = 1 QR Code Unik)
+              </div>
+              <button type="button" onclick="printBulkGenerusQRCards()"
+                class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-extrabold shadow-sm">
+                🖨 Cetak Semua Kartu Terfilter (${filteredList.length} Kartu)
+              </button>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <select onchange="appState.adminEventCardDesa=this.value; renderApp(); hydrateGenerusQRCodesInDOM();"
+                class="px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold bg-white">
+                <option value="ALL">Semua Desa</option>
+                ${desaList.map(d => `<option value="${safeEscEvent(d)}" ${appState.adminEventCardDesa === d ? "selected" : ""}>${safeEscEvent(d)}</option>`).join("")}
+              </select>
+
+              <select onchange="appState.adminEventCardKelompok=this.value; renderApp(); hydrateGenerusQRCodesInDOM();"
+                class="px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold bg-white">
+                <option value="ALL">Semua Kelompok</option>
+                ${activeGroups.map(g => `<option value="${safeEscEvent(g.id)}" ${appState.adminEventCardKelompok === g.id ? "selected" : ""}>${safeEscEvent(g.nama_kelompok)}</option>`).join("")}
+              </select>
+
+              <select onchange="appState.adminEventCardRombel=this.value; renderApp(); hydrateGenerusQRCodesInDOM();"
+                class="px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold bg-white">
+                <option value="ALL">Semua Kelas / Rombel</option>
+                ${uniqueRombelNames.map(rn => `<option value="${safeEscEvent(rn)}" ${appState.adminEventCardRombel === rn ? "selected" : ""}>${safeEscEvent(rn)}</option>`).join("")}
+              </select>
+
+              <input type="text" value="${safeEscEvent(appState.adminEventCardSearch || "")}"
+                oninput="appState.adminEventCardSearch=this.value; renderApp(); hydrateGenerusQRCodesInDOM();"
+                placeholder="Cari nama generus..."
+                class="px-3 py-2 rounded-xl border border-slate-300 text-xs" />
+            </div>
+          </div>
+
+          <!-- Grid Kartu Generus Ber-QR Code -->
+          ${filteredList.length === 0 ? `
+            <div class="bg-white rounded-2xl border border-slate-200 p-8 text-center text-slate-400 text-sm">
+              Tidak ada data generus yang cocok dengan filter kartu.
+            </div>
+          ` : `
+            <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              ${filteredList.map(p => {
+                const kelName = getKelompokName(p.kelompok_id);
+                const desaName = getKelompokDesa(p.kelompok_id);
+                const rombelName = getRombelName(p.rombel_id);
+                const shortCode = String(p.id || "").slice(0, 8).toUpperCase();
+                return `
+                  <div class="bg-white rounded-2xl border-2 border-emerald-800/80 shadow-sm overflow-hidden flex flex-col justify-between">
+                    <!-- Kop Kartu Resmi -->
+                    <div class="bg-gradient-to-r from-emerald-900 to-emerald-800 text-white px-3.5 py-2.5 flex items-center gap-2.5">
+                      ${safeRenderLogoEvent("w-9 h-9")}
+                      <div class="min-w-0 flex-1">
+                        <div class="text-[10px] font-extrabold uppercase tracking-wider text-amber-300">Kartu Identitas Generus</div>
+                        <div class="text-xs font-extrabold truncate">PPG SAK JAGAT RAT JEPARA</div>
+                      </div>
+                      <span class="px-2 py-0.5 rounded-md bg-white/15 text-[10px] font-mono font-bold">
+                        #${safeEscEvent(shortCode)}
+                      </span>
+                    </div>
+
+                    <!-- Isi Kartu + QR Code -->
+                    <div class="p-3.5 flex items-center justify-between gap-3 bg-gradient-to-br from-white to-emerald-50/40">
+                      <div class="min-w-0 flex-1 space-y-1">
+                        <div class="font-extrabold text-slate-900 text-sm leading-snug line-clamp-2">
+                          ${safeEscEvent(p.nama_peserta)}
+                        </div>
+                        <div class="inline-block px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-950 text-[10px] font-extrabold">
+                          ${safeEscEvent(rombelName)} • ${p.jenis_kelamin === "P" ? "Putri (P)" : "Putra (L)"}
+                        </div>
+                        <div class="text-[11px] font-bold text-slate-700 truncate pt-0.5">
+                          🕌 ${safeEscEvent(kelName)}
+                        </div>
+                        <div class="text-[11px] text-slate-500 truncate">
+                          📍 ${safeEscEvent(desaName)}
+                        </div>
+                      </div>
+
+                      <!-- Wadah Render QR Code Unik -->
+                      <div class="p-1.5 bg-white rounded-xl border border-slate-200 shadow-xs shrink-0 flex flex-col items-center">
+                        <div data-gen-qr-id="${safeEscEvent(p.id)}" data-qr-size="88" class="w-[88px] h-[88px] flex items-center justify-center"></div>
+                        <span class="text-[9px] font-mono text-slate-400 mt-1">${safeEscEvent(shortCode)}</span>
+                      </div>
+                    </div>
+
+                    <!-- Footer Aksi Kartu -->
+                    <div class="px-3.5 py-2 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2">
+                      <button type="button" onclick="downloadSingleGenerusQRPNG('${safeEscEvent(p.id)}')"
+                        class="text-xs font-bold text-emerald-800 hover:underline">
+                        ⬇️ Unduh QR
+                      </button>
+                      <button type="button" onclick="printSingleGenerusQRCard('${safeEscEvent(p.id)}')"
+                        class="px-3 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold">
+                        🖨 Cetak Kartu
+                      </button>
+                    </div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    // ----------------------------------------------------------------------------
+    // SUB-TAB 3: DAFTAR EVENT / KEGIATAN DAERAH
+    // ----------------------------------------------------------------------------
+    function renderEventDaftarSubTab(events, allGenerus) {
+      return `
+        <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs sm:text-sm">
+              <thead>
+                <tr class="bg-slate-100 text-slate-700 border-b border-slate-200">
+                  <th class="p-3">Nama Event / Kegiatan</th>
+                  <th class="p-3">Tanggal & Waktu</th>
+                  <th class="p-3">Lokasi</th>
+                  <th class="p-3">Target Peserta</th>
+                  <th class="p-3 text-center">Kehadiran</th>
+                  <th class="p-3 text-center">Status</th>
+                  <th class="p-3 text-center">Aksi</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${events.length === 0 ? `
+                  <tr><td colspan="7" class="p-8 text-center text-slate-400">Belum ada event daerah yang dibuat.</td></tr>
+                ` : events.map(ev => {
+                  const targetCnt = getTargetGenerusForEvent(ev, allGenerus).length;
+                  const hadirCnt = dbStore.event_absensi.filter(a => a.event_id === ev.id).length;
+                  return `
+                    <tr class="hover:bg-slate-50">
+                      <td class="p-3 font-extrabold text-slate-900">${safeEscEvent(ev.nama_event)}</td>
+                      <td class="p-3 text-xs font-semibold text-slate-700 whitespace-nowrap">
+                        ${safeFmtDateEvent(ev.tanggal)}<br/>
+                        <span class="text-slate-400">${safeEscEvent(ev.waktu_mulai || "08:00 WIB")}</span>
+                      </td>
+                      <td class="p-3 text-xs text-slate-700">${safeEscEvent(ev.lokasi || "-")}</td>
+                      <td class="p-3 text-xs font-bold text-emerald-800">${safeEscEvent(ev.target_label || "Semua Generus Se-Daerah")}</td>
+                      <td class="p-3 text-center font-extrabold text-slate-900">${hadirCnt} / ${targetCnt}</td>
+                      <td class="p-3 text-center">
+                        <span class="px-2.5 py-0.5 rounded-full text-xs font-extrabold ${
+                          ev.status === "Aktif" ? "bg-emerald-100 text-emerald-900" :
+                          ev.status === "Selesai" ? "bg-slate-200 text-slate-700" :
+                          "bg-amber-100 text-amber-950"
+                        }">
+                          ${safeEscEvent(ev.status || "Aktif")}
+                        </span>
+                      </td>
+                      <td class="p-3 text-center whitespace-nowrap">
+                        <button type="button" onclick="appState.adminSelectedEventId='${safeEscEvent(ev.id)}'; switchAdminEventSubTab('absensi');"
+                          class="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold mr-1">
+                          Absensi
+                        </button>
+                        <button type="button" onclick="openEventDaerahFormModal('${safeEscEvent(ev.id)}')"
+                          class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold mr-1">
+                          Edit
+                        </button>
+                        <button type="button" onclick="deleteEventDaerah('${safeEscEvent(ev.id)}')"
+                          class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold">
+                          Hapus
+                        </button>
+                      </td>
+                    </tr>
+                  `;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    // ----------------------------------------------------------------------------
+    // LOGIKA TARGET PESERTA EVENT, FORM MODAL, PENCATATAN ABSENSI & CETAK KARTU
+    // ----------------------------------------------------------------------------
+    function getTargetGenerusForEvent(ev, allGenerus) {
+      if (!ev || !ev.target_filter || ev.target_filter === "ALL") return allGenerus;
+      const tf = String(ev.target_filter);
+      if (tf.startsWith("DESA::")) {
+        const desa = tf.slice("DESA::".length);
+        return allGenerus.filter(g => getKelompokDesa(g.kelompok_id) === desa);
+      }
+      if (tf === "REMAJA_MM") {
+        return allGenerus.filter(g => /pra\s*remaja|remaja|muda|nikah/i.test(String(getRombelName(g.rombel_id) || "")));
+      }
+      if (tf === "CABERAWIT") {
+        return allGenerus.filter(g => /caberawit|paud|tk|sd/i.test(String(getRombelName(g.rombel_id) || "")));
+      }
+      return allGenerus;
+    }
+
+    function submitEventDaerahFormDirectly() {
+      const form = document.getElementById("formEventDaerah");
+      if (!form) return;
+      if (typeof form.requestSubmit === "function") {
+        form.requestSubmit();
+      } else {
+        const btn = document.createElement("button");
+        btn.type = "submit";
+        btn.style.display = "none";
+        form.appendChild(btn);
+        btn.click();
+        form.removeChild(btn);
+      }
+    }
+
+    function openEventDaerahFormModal(editEventId = null) {
+      const ev = editEventId ? dbStore.event_daerah.find(e => e.id === editEventId) : null;
+      const defaultDate = ev?.tanggal || (typeof getWIBParts === "function" ? getWIBParts().isoDate : new Date().toISOString().slice(0, 10));
+      const desaList = getSafeDesaOptionsList();
+
+      openModal(
+        ev ? "Edit Event Kegiatan Daerah" : "Buat Event Kegiatan Generus Se-Daerah",
+        `
+          <form id="formEventDaerah" onsubmit="saveEventDaerahForm(event, '${safeEscEvent(editEventId || "")}')" class="space-y-3.5">
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">Nama Event / Kegiatan Daerah *</label>
+              <input id="evNamaInput" type="text" required value="${safeEscEvent(ev?.nama_event || "")}"
+                placeholder="Contoh: Pengajian Muda-Mudi & Remaja Se-Daerah Jepara"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-semibold" />
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Tanggal Pelaksanaan *</label>
+                <input id="evTanggalInput" type="date" required value="${safeEscEvent(defaultDate)}"
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Waktu Mulai (WIB)</label>
+                <input id="evWaktuInput" type="text" value="${safeEscEvent(ev?.waktu_mulai || "08:00 WIB")}"
+                  placeholder="Contoh: 08:00 WIB"
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+              </div>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Lokasi Kegiatan *</label>
+                <input id="evLokasiInput" type="text" required value="${safeEscEvent(ev?.lokasi || "Masjid Daerah Jepara")}"
+                  placeholder="Contoh: Gedung PPG / Masjid Daerah Jepara"
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Status Event</label>
+                <select id="evStatusInput" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white font-bold">
+                  <option value="Aktif" ${(ev?.status || "Aktif") === "Aktif" ? "selected" : ""}>🟢 Aktif (Sedang Berlangsung)</option>
+                  <option value="Akan Datang" ${ev?.status === "Akan Datang" ? "selected" : ""}>🟡 Akan Datang</option>
+                  <option value="Selesai" ${ev?.status === "Selesai" ? "selected" : ""}>⚪ Selesai</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">Target Peserta Kegiatan</label>
+              <select id="evTargetInput" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white font-semibold">
+                <option value="ALL" ${(ev?.target_filter || "ALL") === "ALL" ? "selected" : ""}>Semua Generus Se-Daerah Jepara</option>
+                <option value="REMAJA_MM" ${ev?.target_filter === "REMAJA_MM" ? "selected" : ""}>Khusus Pra Remaja, Remaja & Muda-Mudi</option>
+                <option value="CABERAWIT" ${ev?.target_filter === "CABERAWIT" ? "selected" : ""}>Khusus Caberawit (PAUD/TK & SD)</option>
+                ${desaList.map(d => `<option value="DESA::${safeEscEvent(d)}" ${ev?.target_filter === `DESA::${d}` ? "selected" : ""}>Khusus ${safeEscEvent(d)}</option>`).join("")}
+              </select>
+            </div>
+          </form>
+        `,
+        `
+          <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl border border-slate-300 text-sm font-semibold">Batal</button>
+          <button type="button" onclick="submitEventDaerahFormDirectly()" class="px-5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold">
+            Simpan Event
+          </button>
+        `,
+        "max-w-lg"
+      );
+    }
+
+    async function saveEventDaerahForm(e, editEventId) {
+      e.preventDefault();
+      const namaEvent = document.getElementById("evNamaInput").value.trim();
+      const tanggal = document.getElementById("evTanggalInput").value;
+      const waktuMulai = document.getElementById("evWaktuInput").value.trim();
+      const lokasi = document.getElementById("evLokasiInput").value.trim();
+      const status = document.getElementById("evStatusInput").value;
+      const targetSel = document.getElementById("evTargetInput");
+      const targetFilter = targetSel.value;
+      const targetLabel = targetSel.options[targetSel.selectedIndex]?.text || "Semua Generus Se-Daerah";
+
+      if (!namaEvent || !tanggal) return;
+
+      const row = {
+        id: editEventId || safeGenUUIDEvent(),
+        nama_event: namaEvent,
+        tanggal,
+        waktu_mulai: waktuMulai,
+        lokasi,
+        status,
+        target_filter: targetFilter,
+        target_label: targetLabel,
+        created_at: new Date().toISOString()
+      };
+
+      if (typeof isLiveSupabase !== "undefined" && isLiveSupabase && typeof supabaseClient !== "undefined" && supabaseClient) {
+        try {
+          if (typeof resilientSupabaseMutation === "function") {
+            await resilientSupabaseMutation("event_daerah", "upsert", row, null, { onConflict: "id" });
+          } else {
+            await supabaseClient.from("event_daerah").upsert(row, { onConflict: "id" });
+          }
+        } catch (err) {}
+      }
+
+      if (editEventId) {
+        const idx = dbStore.event_daerah.findIndex(x => x.id === editEventId);
+        if (idx >= 0) dbStore.event_daerah[idx] = { ...dbStore.event_daerah[idx], ...row };
+      } else {
+        dbStore.event_daerah.unshift(row);
+        appState.adminSelectedEventId = row.id;
+      }
+
+      saveEventQRToLocalCache();
+      closeModal();
+      showToast(`Event "${namaEvent}" berhasil disimpan!`, "success");
+      if (typeof logActivity === "function") {
+        logActivity(editEventId ? "Edit Event Daerah" : "Buat Event Daerah", namaEvent);
+      }
+      renderApp();
+    }
+
+    async function executeDeleteEventDaerah(eventId) {
+      if (typeof isLiveSupabase !== "undefined" && isLiveSupabase && typeof supabaseClient !== "undefined" && supabaseClient) {
+        try {
+          if (typeof resilientSupabaseMutation === "function") {
+            await resilientSupabaseMutation("event_absensi", "delete", null, { event_id: eventId });
+            await resilientSupabaseMutation("event_daerah", "delete", null, { id: eventId });
+          } else {
+            await supabaseClient.from("event_absensi").delete().eq("event_id", eventId);
+            await supabaseClient.from("event_daerah").delete().eq("id", eventId);
+          }
+        } catch (err) {}
+      }
+      dbStore.event_daerah = dbStore.event_daerah.filter(e => e.id !== eventId);
+      dbStore.event_absensi = dbStore.event_absensi.filter(a => a.event_id !== eventId);
+      saveEventQRToLocalCache();
+      if (typeof closeModal === "function") closeModal();
+      showToast("Event daerah dihapus.", "info");
+      renderApp();
+    }
+
+    function deleteEventDaerah(eventId) {
+      const target = dbStore.event_daerah.find(e => e.id === eventId);
+      if (!target) return;
+      if (typeof confirmDialog === "function") {
+        confirmDialog(
+          "Hapus Event Daerah?",
+          `Event "${target.nama_event}" beserta data absensinya akan dihapus.`,
+          () => executeDeleteEventDaerah(eventId),
+          "Hapus Event",
+          true
+        );
+      } else if (typeof openModal === "function") {
+        openModal(
+          "Hapus Event Daerah?",
+          `<p class="text-sm text-slate-700">Event <strong>${safeEscEvent(target.nama_event)}</strong> beserta data absensinya akan dihapus permanen.</p>`,
+          `<button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl border border-slate-300 text-sm font-semibold">Batal</button>
+           <button type="button" onclick="executeDeleteEventDaerah('${safeEscEvent(eventId)}')" class="px-4 py-2 rounded-xl bg-rose-600 text-white text-sm font-bold">Hapus Event</button>`,
+          "max-w-md"
+        );
+      } else {
+        executeDeleteEventDaerah(eventId);
+      }
+    }
+
+    function handleManualQRCodeSubmit(e) {
+      e.preventDefault();
+      const input = document.getElementById("manualQrCodeInput");
+      if (!input || !input.value.trim()) return;
+      const val = input.value.trim();
+      input.value = "";
+      recordEventAttendanceByCode(val, "Scanner / Kode QR");
+    }
+
+    function submitManualDropdownGenerus() {
+      const sel = document.getElementById("manualSelectGenerusId");
+      if (!sel || !sel.value) {
+        showToast("Pilih nama generus terlebih dahulu.", "warning");
+        return;
+      }
+      recordEventAttendanceByCode(sel.value, "Input Manual Admin");
+    }
+
+    async function recordEventAttendanceByCode(rawCode, metode = "Scan QR") {
+      const eventId = appState.adminSelectedEventId;
+      if (!eventId) {
+        showToast("Pilih Event Daerah terlebih dahulu.", "warning");
+        return;
+      }
+
+      const parsedId = parseGenerusIdFromQRText(rawCode);
+      const allGenerus = getAllActiveDaerahGenerus();
+      const generus = allGenerus.find(
+        p => p.id === parsedId || String(p.id || "").toUpperCase().startsWith(parsedId.toUpperCase())
+      );
+
+      if (!generus) {
+        showToast(`Kode QR tidak dikenali di Data Generus Se-Daerah (${parsedId.slice(0, 16)}).`, "error");
+        return;
+      }
+
+      const existing = dbStore.event_absensi.find(a => a.event_id === eventId && a.peserta_id === generus.id);
+      if (existing) {
+        showToast(`ℹ️ ${generus.nama_peserta} sudah tercatat hadir (${safeFmtDateTimeEvent(existing.waktu_scan)}).`, "warning");
+        return;
+      }
+
+      const newAbsensi = {
+        id: safeGenUUIDEvent(),
+        event_id: eventId,
+        peserta_id: generus.id,
+        nama_peserta: generus.nama_peserta,
+        nama_kelompok: getKelompokName(generus.kelompok_id),
+        nama_desa: getKelompokDesa(generus.kelompok_id),
+        nama_rombel: getRombelName(generus.rombel_id),
+        metode,
+        waktu_scan: new Date().toISOString()
+      };
+
+      dbStore.event_absensi.unshift(newAbsensi);
+      saveEventQRToLocalCache();
+      if (typeof playNotificationChime === "function") playNotificationChime();
+      showToast(`✅ Hadir: ${generus.nama_peserta} (${newAbsensi.nama_kelompok})`, "success");
+
+      if (typeof isLiveSupabase !== "undefined" && isLiveSupabase && typeof supabaseClient !== "undefined" && supabaseClient) {
+        try {
+          if (typeof resilientSupabaseMutation === "function") {
+            await resilientSupabaseMutation("event_absensi", "upsert", newAbsensi, null, { onConflict: "event_id,peserta_id" });
+          } else {
+            await supabaseClient.from("event_absensi").upsert(newAbsensi, { onConflict: "event_id,peserta_id" });
+          }
+        } catch (err) {}
+      }
+
+      renderApp();
+    }
+
+    async function deleteEventAbsensiLog(logId) {
+      if (typeof isLiveSupabase !== "undefined" && isLiveSupabase && typeof supabaseClient !== "undefined" && supabaseClient) {
+        try {
+          if (typeof resilientSupabaseMutation === "function") {
+            await resilientSupabaseMutation("event_absensi", "delete", null, { id: logId });
+          } else {
+            await supabaseClient.from("event_absensi").delete().eq("id", logId);
+          }
+        } catch (err) {}
+      }
+      dbStore.event_absensi = dbStore.event_absensi.filter(a => a.id !== logId);
+      saveEventQRToLocalCache();
+      showToast("Catatan kehadiran dibatalkan.", "info");
+      renderApp();
+    }
+
+    // Unduh PNG QR Code Satuan
+    function downloadSingleGenerusQRPNG(pesertaId) {
+      const p = (dbStore.peserta || []).find(x => x.id === pesertaId);
+      const slot = document.querySelector(`[data-gen-qr-id="${pesertaId}"]`);
+      const canvas = slot?.querySelector("canvas");
+      const img = slot?.querySelector("img");
+      const dataUrl = canvas ? canvas.toDataURL("image/png") : img?.src;
+      if (!dataUrl || !p) {
+        showToast("QR Code sedang dimuat, silakan coba sesaat lagi.", "warning");
+        return;
+      }
+      const link = document.createElement("a");
+      link.href = dataUrl;
+      link.download = `QR_Generus_${String(p.nama_peserta || "Generus").replace(/\s+/g, "_")}.png`;
+      link.click();
+      showToast(`QR Code ${p.nama_peserta} berhasil diunduh!`, "success");
+    }
+
+    // Helper membangun HTML Kartu Identitas Ber-QR Code untuk Cetak A4
+    function buildPrintableKartuHTML(pesertaList) {
+      const cardsHTML = pesertaList.map(p => {
+        const slot = document.querySelector(`[data-gen-qr-id="${p.id}"]`);
+        const canvas = slot?.querySelector("canvas");
+        const img = slot?.querySelector("img");
+        const qrSrc = canvas ? canvas.toDataURL("image/png") : (img?.src || "");
+        const kelName = getKelompokName(p.kelompok_id);
+        const desaName = getKelompokDesa(p.kelompok_id);
+        const rombelName = getRombelName(p.rombel_id);
+        const shortCode = String(p.id || "").slice(0, 8).toUpperCase();
+
+        return `
+          <div style="border:2px solid #065f46; border-radius:12px; overflow:hidden; page-break-inside:avoid; background:#fff; display:flex; flex-direction:column; justify-content:space-between;">
+            <div style="background:#065f46; color:#fff; padding:6px 10px; display:flex; align-items:center; justify-content:space-between;">
+              <div>
+                <div style="font-size:7pt; font-weight:800; color:#fde047; letter-spacing:0.5px;">KARTU IDENTITAS GENERUS</div>
+                <div style="font-size:8.5pt; font-weight:800;">PPG SAK JAGAT RAT JEPARA</div>
+              </div>
+              <div style="font-size:7.5pt; font-family:monospace; font-weight:700;">#${safeEscEvent(shortCode)}</div>
+            </div>
+            <div style="padding:10px; display:flex; align-items:center; justify-content:space-between; gap:8px;">
+              <div style="flex:1; min-width:0;">
+                <div style="font-size:10pt; font-weight:800; color:#0f172a; margin-bottom:3px;">${safeEscEvent(p.nama_peserta)}</div>
+                <div style="font-size:7.5pt; font-weight:700; color:#065f46; background:#ecfdf5; display:inline-block; padding:2px 6px; border-radius:4px; margin-bottom:4px;">
+                  ${safeEscEvent(rombelName)} (${p.jenis_kelamin === "P" ? "P" : "L"})
+                </div>
+                <div style="font-size:8pt; font-weight:700; color:#334155;">Kelompok: ${safeEscEvent(kelName)}</div>
+                <div style="font-size:7.5pt; color:#64748b;">Wilayah: ${safeEscEvent(desaName)}</div>
+              </div>
+              <div style="text-align:center; border:1px solid #cbd5e1; padding:4px; border-radius:8px; background:#fff;">
+                ${qrSrc ? `<img src="${qrSrc}" style="width:74px; height:74px; display:block;" />` : `<div style="width:74px; height:74px;">QR</div>`}
+                <div style="font-size:6.5pt; font-family:monospace; color:#64748b; margin-top:2px;">${safeEscEvent(shortCode)}</div>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      return `
+        <div style="display:grid; grid-template-columns: repeat(2, 1fr); gap:12px;">
+          ${cardsHTML}
+        </div>
+      `;
+    }
+
+    function printSingleGenerusQRCard(pesertaId) {
+      const p = (dbStore.peserta || []).find(x => x.id === pesertaId);
+      if (!p) return;
+      triggerOfficialPrint(
+        `Kartu Generus Ber-QR Code — ${p.nama_peserta}`,
+        `Kelompok ${getKelompokName(p.kelompok_id)} (${getKelompokDesa(p.kelompok_id)})`,
+        buildPrintableKartuHTML([p]),
+        false
+      );
+    }
+
+    function printBulkGenerusQRCards() {
+      const list = getFilteredGenerusForCards();
+      if (list.length === 0) {
+        showToast("Tidak ada kartu generus untuk dicetak.", "warning");
+        return;
+      }
+      triggerOfficialPrint(
+        "Kartu Identitas Generus Ber-QR Code Se-Daerah Jepara",
+        `Total Dicetak: ${list.length} Kartu Generus (1 Generus = 1 QR Code)`,
+        buildPrintableKartuHTML(list),
+        false
+      );
+    }
+
+    function exportEventAbsensiExcel(eventId) {
+      const ev = dbStore.event_daerah.find(e => e.id === eventId);
+      const logs = dbStore.event_absensi.filter(a => a.event_id === eventId);
+      const rows = logs.map((a, i) => ({
+        No: i + 1,
+        "Waktu Hadir (WIB)": safeFmtDateTimeEvent(a.waktu_scan),
+        "Nama Generus": a.nama_peserta,
+        Desa: a.nama_desa || "-",
+        Kelompok: a.nama_kelompok || "-",
+        "Kelas / Rombel": a.nama_rombel || "-",
+        "Metode Absen": a.metode || "Scan QR"
+      }));
+      exportToExcelFile(
+        rows,
+        "Absensi_Event_QR",
+        `Absensi_${(ev?.nama_event || "Event_Daerah").replace(/\s+/g, "_")}.xlsx`
+      );
+    }
+
+    function printEventAbsensiPDF(eventId) {
+      const ev = dbStore.event_daerah.find(e => e.id === eventId);
+      const logs = dbStore.event_absensi.filter(a => a.event_id === eventId);
+      const bodyHTML = `
+        <table>
+          <thead>
+            <tr style="background:#f1f5f9;">
+              <th>No</th>
+              <th>Waktu Hadir (WIB)</th>
+              <th>Nama Generus</th>
+              <th>Desa</th>
+              <th>Kelompok</th>
+              <th>Kelas / Rombel</th>
+              <th>Metode</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${logs.length === 0 ? `<tr><td colspan="7" style="text-align:center;">Belum ada peserta hadir.</td></tr>` : logs.map((a, i) => `
+              <tr>
+                <td style="text-align:center;">${i + 1}</td>
+                <td>${safeFmtDateTimeEvent(a.waktu_scan)}</td>
+                <td><strong>${safeEscEvent(a.nama_peserta)}</strong></td>
+                <td>${safeEscEvent(a.nama_desa || "-")}</td>
+                <td>${safeEscEvent(a.nama_kelompok || "-")}</td>
+                <td>${safeEscEvent(a.nama_rombel || "-")}</td>
+                <td style="text-align:center;">${safeEscEvent(a.metode || "Scan QR")}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      `;
+      triggerOfficialPrint(
+        `Daftar Hadir Kegiatan — ${ev?.nama_event || "Event Daerah"}`,
+        `Tanggal: ${safeFmtDateEvent(ev?.tanggal)} • Lokasi: ${ev?.lokasi || "-"} • Total Hadir: ${logs.length} Generus`,
+        bodyHTML,
+        false
+      );
+    }
   </script>
 </body>
 </html>
