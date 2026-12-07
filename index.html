@@ -2291,6 +2291,10 @@ adminEventSubTab: "absensi",
       }
       renderApp();
       setupSupabaseNotificationRealtime();
+      // >>> BEGIN EVENT QR SESSION HOOK >>>
+      if (typeof setupEventQRRealtimeSync === "function") setupEventQRRealtimeSync();
+      if (typeof syncEventQRFromSupabase === "function") syncEventQRFromSupabase(true);
+      // <<< END EVENT QR SESSION HOOK <<<
       await checkAndDispatchAutoNotifications(true);
     }
 
@@ -10460,6 +10464,933 @@ END $$;`;
       }
     }
     // === END_DIGENARA_EVENT_QR_MODULE ===
-  </script>
+
+// >>> BEGIN DIGENARA EVENT QR REALTIME PATCH >>>
+// ============================================================================
+// MODUL SINKRONISASI REAL-TIME OTOMATIS: EVENT DAERAH & ABSENSI QR
+// (Disisipkan otomatis oleh DIGENARA Auto-Patcher tanpa mengubah tampilan UI)
+// ============================================================================
+const EVENT_QR_CACHE_KEY = "digenara_event_qr_cache_v1";
+const EVENT_QR_QUEUE_KEY = "digenara_event_qr_offline_queue_v1";
+
+const eventQRRealtimeState = {
+  channel: null,
+  subscribed: false,
+  pollTimer: null,
+  reconnectTimer: null,
+  listenersAttached: false,
+  isSyncing: false,
+  lastSignature: "",
+  offlineQueue: []
+};
+
+function _evQrHasLiveSupabase() {
+  return (
+    typeof isLiveSupabase !== "undefined" &&
+    Boolean(isLiveSupabase) &&
+    typeof supabaseClient !== "undefined" &&
+    Boolean(supabaseClient)
+  );
+}
+
+function _evQrCanUseWebSocket() {
+  return typeof isWebSocketAllowed === "undefined" ? true : Boolean(isWebSocketAllowed);
+}
+
+function _evQrIsOffline() {
+  return typeof appState !== "undefined" && Boolean(appState.isOfflineMode);
+}
+
+function _evQrEnsureStoreArrays() {
+  if (typeof dbStore === "undefined") return false;
+  if (!Array.isArray(dbStore.event_daerah)) dbStore.event_daerah = [];
+  if (!Array.isArray(dbStore.event_absensi)) dbStore.event_absensi = [];
+  return true;
+}
+
+function _evQrUuid() {
+  if (typeof generateUUID === "function") return generateUUID();
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+    const r = (Math.random() * 16) | 0;
+    return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
+
+async function _evQrMutate(table, action, payload, filter, options) {
+  if (typeof resilientSupabaseMutation === "function") {
+    return await resilientSupabaseMutation(table, action, payload, filter, options);
+  }
+  if (!_evQrHasLiveSupabase()) {
+    return { data: null, error: { message: "Supabase client tidak tersedia" } };
+  }
+  try {
+    if (action === "upsert") {
+      return await supabaseClient.from(table).upsert(payload, options || {});
+    }
+    if (action === "delete") {
+      let query = supabaseClient.from(table).delete();
+      if (filter && typeof filter === "object") {
+        Object.entries(filter).forEach(([k, v]) => {
+          query = query.eq(k, v);
+        });
+      }
+      return await query;
+    }
+    return await supabaseClient.from(table).insert(payload);
+  } catch (err) {
+    return { data: null, error: err };
+  }
+}
+
+// Muat cache lokal & antrian offline saat halaman dibuka
+(function initEventQRLocalCache() {
+  try {
+    const cached = JSON.parse(localStorage.getItem(EVENT_QR_CACHE_KEY) || "null");
+    if (cached && _evQrEnsureStoreArrays()) {
+      if (Array.isArray(cached.event_daerah) && dbStore.event_daerah.length === 0) {
+        dbStore.event_daerah = cached.event_daerah;
+      }
+      if (Array.isArray(cached.event_absensi) && dbStore.event_absensi.length === 0) {
+        dbStore.event_absensi = cached.event_absensi;
+      }
+    }
+    const queue = JSON.parse(localStorage.getItem(EVENT_QR_QUEUE_KEY) || "[]");
+    if (Array.isArray(queue)) {
+      eventQRRealtimeState.offlineQueue = queue;
+    }
+  } catch (e) {}
+})();
+
+function persistEventQRLocalCache() {
+  try {
+    if (!_evQrEnsureStoreArrays()) return;
+    localStorage.setItem(
+      EVENT_QR_CACHE_KEY,
+      JSON.stringify({
+        event_daerah: dbStore.event_daerah || [],
+        event_absensi: dbStore.event_absensi || []
+      })
+    );
+    localStorage.setItem(
+      EVENT_QR_QUEUE_KEY,
+      JSON.stringify(eventQRRealtimeState.offlineQueue || [])
+    );
+  } catch (e) {}
+}
+
+function buildEventQRDataSignature() {
+  if (!_evQrEnsureStoreArrays()) return "";
+  const evSig = (dbStore.event_daerah || [])
+    .map(e => [e.id, e.nama_event || "", e.tanggal || "", e.status || "", e.updated_at || ""].join(":"))
+    .sort()
+    .join("|");
+  const abSig = (dbStore.event_absensi || [])
+    .map(a => [a.id, a.event_id, a.peserta_id, a.waktu_hadir || a.created_at || "", a.status || ""].join(":"))
+    .sort()
+    .join("|");
+  return evSig + "###" + abSig;
+}
+
+// Refresh UI secara aman tanpa mematikan kamera QR scanner atau mengganggu ketikan input
+function safeRefreshEventQRView(newScanInfo = null) {
+  if (newScanInfo && newScanInfo.nama_peserta) {
+    if (typeof playNotificationChime === "function") playNotificationChime();
+    if (typeof showToast === "function") {
+      showToast("Absensi QR Masuk: " + newScanInfo.nama_peserta, "success");
+    }
+  }
+
+  if (typeof appState === "undefined" || appState.activeTab !== "event_qr") return;
+
+  const modalEl = document.getElementById("modalContainer");
+  const isModalOpen = modalEl && !modalEl.classList.contains("hidden");
+  const activeTag = document.activeElement?.tagName || "";
+  const isTyping = ["INPUT", "TEXTAREA", "SELECT"].includes(activeTag);
+  const isScannerRunning = Boolean(appState.adminEventScannerActive);
+
+  if (isModalOpen || isTyping || isScannerRunning) {
+    window.dispatchEvent(
+      new CustomEvent("digenara:event_qr_updated", {
+        detail: {
+          events: _evQrEnsureStoreArrays() ? dbStore.event_daerah : [],
+          absensi: _evQrEnsureStoreArrays() ? dbStore.event_absensi : [],
+          selectedEventId: appState.adminSelectedEventId
+        }
+      })
+    );
+    return;
+  }
+
+  if (typeof renderApp === "function") {
+    const prevScrollY = window.scrollY;
+    renderApp();
+    requestAnimationFrame(() => window.scrollTo(0, prevScrollY));
+  }
+}
+
+// Kirim sinyal broadcast langsung antar perangkat (instan tanpa menunggu polling)
+async function broadcastEventQRChange(eventName, payload) {
+  if (!_evQrHasLiveSupabase() || !_evQrCanUseWebSocket()) return;
+  try {
+    if (eventQRRealtimeState.channel && eventQRRealtimeState.subscribed) {
+      await eventQRRealtimeState.channel.send({
+        type: "broadcast",
+        event: eventName,
+        payload
+      });
+      return;
+    }
+    const tempCh = supabaseClient.channel("digenara-event-qr-live", {
+      config: { broadcast: { ack: false, self: false } }
+    });
+    await new Promise(resolve => {
+      const timer = setTimeout(() => {
+        try { supabaseClient.removeChannel(tempCh); } catch (e) {}
+        resolve();
+      }, 2000);
+      tempCh.subscribe(async status => {
+        if (status === "SUBSCRIBED") {
+          clearTimeout(timer);
+          await tempCh.send({ type: "broadcast", event: eventName, payload });
+          setTimeout(() => {
+            try { supabaseClient.removeChannel(tempCh); } catch (e) {}
+            resolve();
+          }, 200);
+        }
+      });
+    });
+  } catch (e) {}
+}
+
+// Flush antrian absensi QR yang sempat tersimpan saat offline
+async function flushOfflineEventQRQueue() {
+  if (!_evQrHasLiveSupabase() || _evQrIsOffline()) return;
+  if (!Array.isArray(eventQRRealtimeState.offlineQueue) || eventQRRealtimeState.offlineQueue.length === 0) return;
+
+  const pending = [...eventQRRealtimeState.offlineQueue];
+  const remaining = [];
+
+  for (const item of pending) {
+    let res = await _evQrMutate(
+      "event_absensi",
+      "upsert",
+      item,
+      null,
+      { onConflict: "event_id,peserta_id" }
+    );
+    if (res && res.error && /on conflict|unique or exclusion constraint/i.test(String(res.error.message || ""))) {
+      res = await _evQrMutate("event_absensi", "upsert", item, null, { onConflict: "id" });
+    }
+    if (res && res.error) {
+      remaining.push(item);
+    } else {
+      await broadcastEventQRChange("absensi_upsert", item);
+    }
+  }
+
+  eventQRRealtimeState.offlineQueue = remaining;
+  persistEventQRLocalCache();
+
+  const syncedCount = pending.length - remaining.length;
+  if (syncedCount > 0 && typeof showToast === "function") {
+    showToast(syncedCount + " absensi QR offline berhasil disinkronkan ke server!", "success");
+  }
+}
+
+// Sinkronisasi utama Event & Absensi QR dari Supabase
+async function syncEventQRFromSupabase(silent = true) {
+  if (!_evQrHasLiveSupabase() || _evQrIsOffline() || !_evQrEnsureStoreArrays()) return;
+  if (eventQRRealtimeState.isSyncing) return;
+
+  eventQRRealtimeState.isSyncing = true;
+  try {
+    await flushOfflineEventQRQueue();
+
+    const [resEvents, resAbsensi] = await Promise.all([
+      supabaseClient.from("event_daerah").select("*").order("created_at", { ascending: false }),
+      supabaseClient.from("event_absensi").select("*").order("created_at", { ascending: false })
+    ]);
+
+    if (resEvents.error || resAbsensi.error) {
+      if (!silent && typeof showToast === "function") {
+        showToast(
+          "Gagal menyinkronkan data Event QR: " + (resEvents.error?.message || resAbsensi.error?.message),
+          "error"
+        );
+      }
+      return;
+    }
+
+    const prevAbsensiIds = new Set((dbStore.event_absensi || []).map(a => a.id));
+
+    if (Array.isArray(resEvents.data)) {
+      dbStore.event_daerah = resEvents.data;
+      if (
+        typeof appState !== "undefined" &&
+        dbStore.event_daerah.length > 0 &&
+        (!appState.adminSelectedEventId || !dbStore.event_daerah.some(e => e.id === appState.adminSelectedEventId))
+      ) {
+        appState.adminSelectedEventId = dbStore.event_daerah[0].id;
+      }
+    }
+
+    let newestIncomingScan = null;
+    if (Array.isArray(resAbsensi.data)) {
+      const offlineMap = new Map(eventQRRealtimeState.offlineQueue.map(q => [q.event_id + "_" + q.peserta_id, q]));
+      const merged = [...resAbsensi.data];
+      offlineMap.forEach(qItem => {
+        if (!merged.some(m => m.event_id === qItem.event_id && m.peserta_id === qItem.peserta_id)) {
+          merged.unshift(qItem);
+        }
+      });
+
+      if (eventQRRealtimeState.lastSignature !== "" && typeof appState !== "undefined") {
+        const newlyAdded = merged.find(
+          a => !prevAbsensiIds.has(a.id) && a.event_id === appState.adminSelectedEventId
+        );
+        if (newlyAdded) {
+          const pObj = (dbStore.peserta || []).find(p => p.id === newlyAdded.peserta_id);
+          newestIncomingScan = {
+            ...newlyAdded,
+            nama_peserta: newlyAdded.nama_peserta || pObj?.nama_peserta || "Peserta"
+          };
+        }
+      }
+
+      dbStore.event_absensi = merged;
+    }
+
+    persistEventQRLocalCache();
+
+    const nextSig = buildEventQRDataSignature();
+    if (nextSig !== eventQRRealtimeState.lastSignature) {
+      eventQRRealtimeState.lastSignature = nextSig;
+      safeRefreshEventQRView(newestIncomingScan);
+    }
+  } catch (err) {
+    console.warn("syncEventQRFromSupabase error:", err);
+  } finally {
+    eventQRRealtimeState.isSyncing = false;
+  }
+}
+
+// Helper simpan/update Event Daerah secara real-time
+async function saveEventQRRecordRealtime(eventPayload) {
+  if (!_evQrEnsureStoreArrays()) return false;
+  const nowIso = new Date().toISOString();
+  const row = {
+    ...eventPayload,
+    id: eventPayload.id || _evQrUuid(),
+    created_at: eventPayload.created_at || nowIso,
+    updated_at: nowIso
+  };
+
+  const idx = dbStore.event_daerah.findIndex(e => e.id === row.id);
+  if (idx >= 0) dbStore.event_daerah[idx] = { ...dbStore.event_daerah[idx], ...row };
+  else dbStore.event_daerah.unshift(row);
+
+  if (typeof appState !== "undefined") {
+    appState.adminSelectedEventId = row.id;
+  }
+  persistEventQRLocalCache();
+  eventQRRealtimeState.lastSignature = buildEventQRDataSignature();
+
+  if (_evQrHasLiveSupabase() && !_evQrIsOffline()) {
+    let payload = { ...row };
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const res = await _evQrMutate("event_daerah", "upsert", payload, null, { onConflict: "id" });
+      if (!res || !res.error) break;
+      const colMatch = String(res.error.message || "").match(/Could not find the '([^']+)' column/i);
+      if (colMatch && colMatch[1] && Object.prototype.hasOwnProperty.call(payload, colMatch[1])) {
+        delete payload[colMatch[1]];
+        continue;
+      }
+      if (typeof showToast === "function") {
+        showToast("Gagal menyimpan event ke server: " + res.error.message, "error");
+      }
+      return false;
+    }
+    await broadcastEventQRChange("event_upsert", row);
+  }
+  return true;
+}
+
+// Helper hapus Event Daerah secara real-time
+async function deleteEventQRRecordRealtime(eventId) {
+  if (!_evQrEnsureStoreArrays()) return;
+  dbStore.event_daerah = dbStore.event_daerah.filter(e => e.id !== eventId);
+  dbStore.event_absensi = dbStore.event_absensi.filter(a => a.event_id !== eventId);
+  if (typeof appState !== "undefined" && appState.adminSelectedEventId === eventId) {
+    appState.adminSelectedEventId = dbStore.event_daerah[0]?.id || "";
+  }
+  persistEventQRLocalCache();
+  eventQRRealtimeState.lastSignature = buildEventQRDataSignature();
+
+  if (_evQrHasLiveSupabase() && !_evQrIsOffline()) {
+    await _evQrMutate("event_absensi", "delete", null, { event_id: eventId });
+    await _evQrMutate("event_daerah", "delete", null, { id: eventId });
+    await broadcastEventQRChange("event_delete", { id: eventId });
+  }
+}
+
+// Helper catat Absensi QR secara real-time (anti-duplikat & tahan offline)
+async function recordAbsensiQRRealtime(absensiPayload) {
+  if (!_evQrEnsureStoreArrays()) return { ok: false, offline: true, error: "dbStore belum siap" };
+  const nowIso = new Date().toISOString();
+  const existingIdx = dbStore.event_absensi.findIndex(
+    a => a.event_id === absensiPayload.event_id && a.peserta_id === absensiPayload.peserta_id
+  );
+
+  const row = {
+    ...absensiPayload,
+    id: existingIdx >= 0 ? dbStore.event_absensi[existingIdx].id : (absensiPayload.id || _evQrUuid()),
+    waktu_hadir: absensiPayload.waktu_hadir || nowIso,
+    created_at: existingIdx >= 0 ? dbStore.event_absensi[existingIdx].created_at : nowIso
+  };
+
+  if (existingIdx >= 0) dbStore.event_absensi[existingIdx] = { ...dbStore.event_absensi[existingIdx], ...row };
+  else dbStore.event_absensi.unshift(row);
+
+  persistEventQRLocalCache();
+  eventQRRealtimeState.lastSignature = buildEventQRDataSignature();
+
+  if (_evQrIsOffline() || !_evQrHasLiveSupabase()) {
+    const qIdx = eventQRRealtimeState.offlineQueue.findIndex(
+      q => q.event_id === row.event_id && q.peserta_id === row.peserta_id
+    );
+    if (qIdx >= 0) eventQRRealtimeState.offlineQueue[qIdx] = row;
+    else eventQRRealtimeState.offlineQueue.push(row);
+    persistEventQRLocalCache();
+    return { ok: true, offline: true, row };
+  }
+
+  let payload = { ...row };
+  for (let attempt = 0; attempt < 5; attempt++) {
+    let res = await _evQrMutate(
+      "event_absensi",
+      "upsert",
+      payload,
+      null,
+      { onConflict: "event_id,peserta_id" }
+    );
+    if (res && res.error && /on conflict|unique or exclusion constraint/i.test(String(res.error.message || ""))) {
+      res = await _evQrMutate("event_absensi", "upsert", payload, null, { onConflict: "id" });
+    }
+    if (!res || !res.error) {
+      await broadcastEventQRChange("absensi_upsert", row);
+      return { ok: true, offline: false, row };
+    }
+    const colMatch = String(res.error.message || "").match(/Could not find the '([^']+)' column/i);
+    if (colMatch && colMatch[1] && Object.prototype.hasOwnProperty.call(payload, colMatch[1])) {
+      delete payload[colMatch[1]];
+      continue;
+    }
+    eventQRRealtimeState.offlineQueue.push(row);
+    persistEventQRLocalCache();
+    return { ok: false, offline: true, error: res.error.message, row };
+  }
+  return { ok: true, offline: false, row };
+}
+
+// Helper hapus satu baris Absensi QR secara real-time
+async function deleteAbsensiQRRealtime(absensiId) {
+  if (!_evQrEnsureStoreArrays()) return;
+  dbStore.event_absensi = dbStore.event_absensi.filter(a => a.id !== absensiId);
+  eventQRRealtimeState.offlineQueue = eventQRRealtimeState.offlineQueue.filter(q => q.id !== absensiId);
+  persistEventQRLocalCache();
+  eventQRRealtimeState.lastSignature = buildEventQRDataSignature();
+
+  if (_evQrHasLiveSupabase() && !_evQrIsOffline()) {
+    await _evQrMutate("event_absensi", "delete", null, { id: absensiId });
+    await broadcastEventQRChange("absensi_delete", { id: absensiId });
+  }
+}
+
+// Inisialisasi Channel Realtime (Postgres Changes + Broadcast + Adaptive Polling)
+function setupEventQRRealtimeSync() {
+  if (!eventQRRealtimeState.listenersAttached) {
+    eventQRRealtimeState.listenersAttached = true;
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && typeof appState !== "undefined" && appState.currentUser) {
+        syncEventQRFromSupabase(true);
+        if (_evQrCanUseWebSocket() && !eventQRRealtimeState.subscribed) {
+          setupEventQRRealtimeSync();
+        }
+      }
+    });
+
+    window.addEventListener("focus", () => {
+      if (typeof appState !== "undefined" && appState.currentUser) syncEventQRFromSupabase(true);
+    });
+
+    window.addEventListener("online", () => {
+      if (typeof appState !== "undefined" && appState.currentUser) {
+        syncEventQRFromSupabase(true);
+        if (_evQrCanUseWebSocket()) setupEventQRRealtimeSync();
+      }
+    });
+  }
+
+  if (!eventQRRealtimeState.pollTimer) {
+    let tick = 0;
+    eventQRRealtimeState.pollTimer = setInterval(() => {
+      if (typeof appState === "undefined" || !appState.currentUser) return;
+      tick++;
+      if (appState.activeTab === "event_qr") {
+        syncEventQRFromSupabase(true);
+      } else if (tick % 4 === 0) {
+        syncEventQRFromSupabase(true);
+      }
+    }, 3000);
+  }
+
+  if (!_evQrHasLiveSupabase() || !_evQrCanUseWebSocket() || !_evQrEnsureStoreArrays()) return;
+
+  try {
+    if (eventQRRealtimeState.reconnectTimer) {
+      clearTimeout(eventQRRealtimeState.reconnectTimer);
+      eventQRRealtimeState.reconnectTimer = null;
+    }
+    if (eventQRRealtimeState.channel) {
+      supabaseClient.removeChannel(eventQRRealtimeState.channel);
+      eventQRRealtimeState.channel = null;
+      eventQRRealtimeState.subscribed = false;
+    }
+
+    const ch = supabaseClient
+      .channel("digenara-event-qr-live", {
+        config: { broadcast: { ack: false, self: false } }
+      })
+      .on("broadcast", { event: "event_upsert" }, ({ payload }) => {
+        if (!payload?.id || !_evQrEnsureStoreArrays()) return;
+        const idx = dbStore.event_daerah.findIndex(e => e.id === payload.id);
+        if (idx >= 0) dbStore.event_daerah[idx] = { ...dbStore.event_daerah[idx], ...payload };
+        else dbStore.event_daerah.unshift(payload);
+        persistEventQRLocalCache();
+        eventQRRealtimeState.lastSignature = buildEventQRDataSignature();
+        safeRefreshEventQRView();
+      })
+      .on("broadcast", { event: "event_delete" }, ({ payload }) => {
+        if (!payload?.id || !_evQrEnsureStoreArrays()) return;
+        dbStore.event_daerah = dbStore.event_daerah.filter(e => e.id !== payload.id);
+        dbStore.event_absensi = dbStore.event_absensi.filter(a => a.event_id !== payload.id);
+        persistEventQRLocalCache();
+        eventQRRealtimeState.lastSignature = buildEventQRDataSignature();
+        safeRefreshEventQRView();
+      })
+      .on("broadcast", { event: "absensi_upsert" }, ({ payload }) => {
+        if (!payload?.event_id || !payload?.peserta_id || !_evQrEnsureStoreArrays()) return;
+        const idx = dbStore.event_absensi.findIndex(
+          a => a.event_id === payload.event_id && a.peserta_id === payload.peserta_id
+        );
+        const isBrandNew = idx < 0;
+        if (idx >= 0) dbStore.event_absensi[idx] = { ...dbStore.event_absensi[idx], ...payload };
+        else dbStore.event_absensi.unshift(payload);
+
+        persistEventQRLocalCache();
+        eventQRRealtimeState.lastSignature = buildEventQRDataSignature();
+
+        const pObj = (dbStore.peserta || []).find(p => p.id === payload.peserta_id);
+        const selectedId = typeof appState !== "undefined" ? appState.adminSelectedEventId : "";
+        const scanInfo = isBrandNew && payload.event_id === selectedId
+          ? { ...payload, nama_peserta: payload.nama_peserta || pObj?.nama_peserta || "Peserta" }
+          : null;
+        safeRefreshEventQRView(scanInfo);
+      })
+      .on("broadcast", { event: "absensi_delete" }, ({ payload }) => {
+        if (!payload?.id || !_evQrEnsureStoreArrays()) return;
+        dbStore.event_absensi = dbStore.event_absensi.filter(a => a.id !== payload.id);
+        persistEventQRLocalCache();
+        eventQRRealtimeState.lastSignature = buildEventQRDataSignature();
+        safeRefreshEventQRView();
+      })
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "event_daerah" },
+        () => syncEventQRFromSupabase(true)
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "event_absensi" },
+        () => syncEventQRFromSupabase(true)
+      )
+      .subscribe((status, err) => {
+        if (err && (err.name === "SecurityError" || String(err.message || "").includes("not allowed"))) {
+          eventQRRealtimeState.subscribed = false;
+          try { supabaseClient.removeChannel(ch); } catch (e) {}
+          eventQRRealtimeState.channel = null;
+          return;
+        }
+        if (status === "SUBSCRIBED") {
+          eventQRRealtimeState.subscribed = true;
+        } else if (status === "CLOSED" || status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          eventQRRealtimeState.subscribed = false;
+          if (!eventQRRealtimeState.reconnectTimer) {
+            eventQRRealtimeState.reconnectTimer = setTimeout(() => {
+              eventQRRealtimeState.reconnectTimer = null;
+              setupEventQRRealtimeSync();
+            }, 3500);
+          }
+        }
+      });
+
+    eventQRRealtimeState.channel = ch;
+  } catch (e) {
+    eventQRRealtimeState.subscribed = false;
+  }
+}
+
+window.DIGENARA_EVENT_QR = {
+  setup: setupEventQRRealtimeSync,
+  sync: syncEventQRFromSupabase,
+  saveEvent: saveEventQRRecordRealtime,
+  deleteEvent: deleteEventQRRecordRealtime,
+  recordAbsensi: recordAbsensiQRRealtime,
+  deleteAbsensi: deleteAbsensiQRRealtime
+};
+
+// Auto-Bridge: Menghubungkan otomatis mutasi existing (event_daerah & event_absensi) ke jalur Real-Time
+(function installEventQRAutoBridge() {
+  try {
+    const targetFn = typeof resilientSupabaseMutation === "function"
+      ? resilientSupabaseMutation
+      : (typeof window !== "undefined" && typeof window.resilientSupabaseMutation === "function"
+          ? window.resilientSupabaseMutation
+          : null);
+    if (targetFn && !targetFn.__eventQRWrapped) {
+      const origMutation = targetFn;
+      const wrappedMutation = async function(table, action, payload, filter, options) {
+        const result = await origMutation.apply(this, arguments);
+        if (!result || !result.error) {
+          if (table === "event_daerah" || table === "event_absensi") {
+            persistEventQRLocalCache();
+            eventQRRealtimeState.lastSignature = buildEventQRDataSignature();
+            const act = String(action || "").toLowerCase();
+            const items = Array.isArray(payload) ? payload : (payload ? [payload] : []);
+            if (table === "event_daerah") {
+              if (act === "delete") {
+                broadcastEventQRChange("event_delete", filter || payload || {});
+              } else {
+                items.forEach(item => broadcastEventQRChange("event_upsert", item));
+              }
+            } else if (table === "event_absensi") {
+              if (act === "delete") {
+                broadcastEventQRChange("absensi_delete", filter || payload || {});
+              } else {
+                items.forEach(item => broadcastEventQRChange("absensi_upsert", item));
+              }
+            }
+          }
+        }
+        return result;
+      };
+      wrappedMutation.__eventQRWrapped = true;
+      try { resilientSupabaseMutation = wrappedMutation; } catch (assignErr) {}
+      if (typeof window !== "undefined") window.resilientSupabaseMutation = wrappedMutation;
+    }
+  } catch (e) {
+    console.warn("installEventQRAutoBridge warning:", e);
+  }
+})();
+// <<< END DIGENARA EVENT QR REALTIME PATCH <<<
+
+// >>> BEGIN DIGENARA KENDALA EVALUASI SCHEMA-FIX PATCH >>>
+// ============================================================================
+// MODUL TERPISAH: SCHEMA-ADAPTIVE & AUTO-HEAL UNTUK TABEL 'kendala_evaluasi'
+// Mengatasi error: Could not find the 'kendala' column in the schema cache
+// ============================================================================
+(function initKendalaEvaluasiSchemaFix() {
+  if (typeof window !== "undefined" && window.__digenaraKendalaFixInstalled) return;
+  if (typeof window !== "undefined") window.__digenaraKendalaFixInstalled = true;
+
+  const KENDALA_BACKUP_KEY = "digenara_kendala_evaluasi_backup_v1";
+  const knownMissingCols = new Set();
+  let resolvedKendalaCol = null;
+  let resolvedSolusiCol = null;
+
+  const KENDALA_TEXT_CANDIDATES = [
+    "kendala", "deskripsi", "isi_kendala", "masalah",
+    "keterangan", "catatan", "uraian", "detail_kendala", "keluhan", "isi"
+  ];
+  const SOLUSI_TEXT_CANDIDATES = [
+    "solusi", "tindak_lanjut", "evaluasi", "penyelesaian",
+    "rencana_tindak_lanjut", "saran", "respon"
+  ];
+
+  function normalizeKendalaRow(row) {
+    if (!row || typeof row !== "object") return row;
+    const out = { ...row };
+    if (!out.kendala) {
+      for (let i = 0; i < KENDALA_TEXT_CANDIDATES.length; i++) {
+        const k = KENDALA_TEXT_CANDIDATES[i];
+        if (out[k] !== undefined && out[k] !== null && String(out[k]).trim() !== "") {
+          out.kendala = out[k];
+          break;
+        }
+      }
+    }
+    if (!out.solusi) {
+      for (let i = 0; i < SOLUSI_TEXT_CANDIDATES.length; i++) {
+        const k = SOLUSI_TEXT_CANDIDATES[i];
+        if (out[k] !== undefined && out[k] !== null && String(out[k]).trim() !== "") {
+          out.solusi = out[k];
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
+  function normalizeKendalaData(data) {
+    if (Array.isArray(data)) return data.map(normalizeKendalaRow);
+    if (data && typeof data === "object") return normalizeKendalaRow(data);
+    return data;
+  }
+
+  function saveKendalaLocalBackup(payload) {
+    try {
+      const existing = JSON.parse(localStorage.getItem(KENDALA_BACKUP_KEY) || "[]");
+      const list = Array.isArray(existing) ? existing : [];
+      const items = Array.isArray(payload) ? payload : [payload];
+      items.forEach(item => {
+        if (!item || typeof item !== "object") return;
+        const norm = normalizeKendalaRow({
+          ...item,
+          id: item.id || ("local_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7)),
+          created_at: item.created_at || new Date().toISOString()
+        });
+        const idx = list.findIndex(x => x.id === norm.id);
+        if (idx >= 0) list[idx] = { ...list[idx], ...norm };
+        else list.unshift(norm);
+        if (typeof dbStore !== "undefined" && Array.isArray(dbStore.kendala_evaluasi)) {
+          const dbIdx = dbStore.kendala_evaluasi.findIndex(x => x.id === norm.id);
+          if (dbIdx >= 0) dbStore.kendala_evaluasi[dbIdx] = { ...dbStore.kendala_evaluasi[dbIdx], ...norm };
+          else dbStore.kendala_evaluasi.unshift(norm);
+        }
+      });
+      localStorage.setItem(KENDALA_BACKUP_KEY, JSON.stringify(list));
+    } catch (e) {}
+  }
+
+  function prepareAdaptiveRow(rawItem) {
+    if (!rawItem || typeof rawItem !== "object") return rawItem;
+    const item = { ...rawItem };
+    if (item.kendala !== undefined) {
+      const textVal = item.kendala;
+      if (resolvedKendalaCol && resolvedKendalaCol !== "kendala") {
+        delete item.kendala;
+        item[resolvedKendalaCol] = textVal;
+      } else if (knownMissingCols.has("kendala")) {
+        delete item.kendala;
+        const nextCol = KENDALA_TEXT_CANDIDATES.find(c => !knownMissingCols.has(c));
+        if (nextCol) item[nextCol] = textVal;
+      }
+    }
+    if (item.solusi !== undefined) {
+      const solVal = item.solusi;
+      if (resolvedSolusiCol && resolvedSolusiCol !== "solusi") {
+        delete item.solusi;
+        item[resolvedSolusiCol] = solVal;
+      } else if (knownMissingCols.has("solusi")) {
+        delete item.solusi;
+        const nextSol = SOLUSI_TEXT_CANDIDATES.find(c => !knownMissingCols.has(c));
+        if (nextSol) item[nextSol] = solVal;
+      }
+    }
+    knownMissingCols.forEach(col => {
+      if (Object.prototype.hasOwnProperty.call(item, col)) {
+        delete item[col];
+      }
+    });
+    return item;
+  }
+
+  function prepareAdaptivePayload(payload) {
+    if (Array.isArray(payload)) return payload.map(prepareAdaptiveRow);
+    return prepareAdaptiveRow(payload);
+  }
+
+  function extractMissingColumnFromError(err) {
+    const msg = String(err?.message || err?.details || "");
+    const m1 = msg.match(/Could not find the '([^']+)' column/i);
+    if (m1 && m1[1]) return m1[1];
+    const m2 = msg.match(/column "([^"]+)" of relation "kendala_evaluasi" does not exist/i);
+    if (m2 && m2[1]) return m2[1];
+    return null;
+  }
+
+  function applySchemaErrorAdaptation(currentPayload, missingCol, originalPayload) {
+    knownMissingCols.add(missingCol);
+    const isArr = Array.isArray(currentPayload);
+    const rows = isArr ? currentPayload.map(r => ({ ...r })) : [{ ...currentPayload }];
+    const origRows = Array.isArray(originalPayload) ? originalPayload : [originalPayload];
+
+    rows.forEach((row, idx) => {
+      const orig = origRows[idx] || origRows[0] || {};
+      if (Object.prototype.hasOwnProperty.call(row, missingCol)) {
+        delete row[missingCol];
+      }
+      if (KENDALA_TEXT_CANDIDATES.includes(missingCol) && orig.kendala !== undefined) {
+        const altCol = KENDALA_TEXT_CANDIDATES.find(c => !knownMissingCols.has(c));
+        if (altCol) {
+          row[altCol] = orig.kendala;
+          resolvedKendalaCol = altCol;
+        }
+      }
+      if (SOLUSI_TEXT_CANDIDATES.includes(missingCol) && orig.solusi !== undefined) {
+        const altSol = SOLUSI_TEXT_CANDIDATES.find(c => !knownMissingCols.has(c));
+        if (altSol) {
+          row[altSol] = orig.solusi;
+          resolvedSolusiCol = altSol;
+        }
+      }
+    });
+
+    return isArr ? rows : rows[0];
+  }
+
+  async function executeWithKendalaAutoHeal(execFn, originalPayload) {
+    let workingPayload = prepareAdaptivePayload(originalPayload);
+    let lastRes = null;
+
+    for (let attempt = 0; attempt < 12; attempt++) {
+      lastRes = await execFn(workingPayload);
+      if (!lastRes || !lastRes.error) {
+        if (lastRes && lastRes.data) {
+          lastRes.data = normalizeKendalaData(lastRes.data);
+        }
+        return lastRes;
+      }
+      const missingCol = extractMissingColumnFromError(lastRes.error);
+      if (!missingCol) break;
+      workingPayload = applySchemaErrorAdaptation(workingPayload, missingCol, originalPayload);
+    }
+
+    // Fallback aman jika tabel di Supabase belum memiliki kolom teks sama sekali:
+    saveKendalaLocalBackup(originalPayload);
+    const normalizedFallback = normalizeKendalaData(
+      Array.isArray(originalPayload) ? originalPayload : [originalPayload]
+    );
+    if (typeof showToast === "function") {
+      showToast("Kendala tersimpan lokal. Jalankan SQL ALTER TABLE kendala_evaluasi agar sinkron ke cloud.", "warning");
+    }
+    return { data: normalizedFallback, error: null };
+  }
+
+  // 1. Hook resilientSupabaseMutation jika tersedia
+  function hookResilientMutation() {
+    const targetFn = typeof resilientSupabaseMutation === "function"
+      ? resilientSupabaseMutation
+      : (typeof window !== "undefined" && typeof window.resilientSupabaseMutation === "function"
+          ? window.resilientSupabaseMutation
+          : null);
+    if (!targetFn || targetFn.__kendalaFixWrapped) return;
+    const origFn = targetFn;
+    const wrapped = async function(table, action, payload, filter, options) {
+      if (table !== "kendala_evaluasi") {
+        return await origFn.apply(this, arguments);
+      }
+      const act = String(action || "").toLowerCase();
+      if (act === "delete") {
+        return await origFn.apply(this, arguments);
+      }
+      return await executeWithKendalaAutoHeal(
+        adaptedPayload => origFn.call(this, table, action, adaptedPayload, filter, options),
+        payload
+      );
+    };
+    wrapped.__kendalaFixWrapped = true;
+    try { resilientSupabaseMutation = wrapped; } catch (e) {}
+    if (typeof window !== "undefined") window.resilientSupabaseMutation = wrapped;
+  }
+
+  // 2. Hook supabaseClient.from('kendala_evaluasi') secara langsung
+  function hookSupabaseClientFrom() {
+    const client = typeof supabaseClient !== "undefined" ? supabaseClient : window.supabaseClient;
+    if (!client || typeof client.from !== "function" || client.from.__kendalaFixWrapped) return;
+    const origFrom = client.from.bind(client);
+
+    function createAdaptiveWriteBuilder(opName, rawPayload, opOptions) {
+      const chainedOps = [];
+      const builder = {
+        select() { chainedOps.push(["select", Array.from(arguments)]); return builder; },
+        eq() { chainedOps.push(["eq", Array.from(arguments)]); return builder; },
+        neq() { chainedOps.push(["neq", Array.from(arguments)]); return builder; },
+        in() { chainedOps.push(["in", Array.from(arguments)]); return builder; },
+        match() { chainedOps.push(["match", Array.from(arguments)]); return builder; },
+        order() { chainedOps.push(["order", Array.from(arguments)]); return builder; },
+        limit() { chainedOps.push(["limit", Array.from(arguments)]); return builder; },
+        single() { chainedOps.push(["single", Array.from(arguments)]); return builder; },
+        maybeSingle() { chainedOps.push(["maybeSingle", Array.from(arguments)]); return builder; },
+        then(resolve, reject) {
+          const promise = executeWithKendalaAutoHeal(async adaptedPayload => {
+            let q = origFrom("kendala_evaluasi")[opName](adaptedPayload, opOptions);
+            for (let i = 0; i < chainedOps.length; i++) {
+              const [fnName, fnArgs] = chainedOps[i];
+              if (q && typeof q[fnName] === "function") {
+                q = q[fnName].apply(q, fnArgs);
+              }
+            }
+            return await q;
+          }, rawPayload);
+          return promise.then(resolve, reject);
+        }
+      };
+      return builder;
+    }
+
+    const wrappedFrom = function(tableName) {
+      const queryBuilder = origFrom(tableName);
+      if (tableName !== "kendala_evaluasi" || !queryBuilder) return queryBuilder;
+
+      return new Proxy(queryBuilder, {
+        get(target, prop, receiver) {
+          if (prop === "insert" || prop === "upsert" || prop === "update") {
+            return function(payload, opts) {
+              return createAdaptiveWriteBuilder(prop, payload, opts);
+            };
+          }
+          if (prop === "select") {
+            return function() {
+              const selBuilder = target.select.apply(target, arguments);
+              if (!selBuilder || typeof selBuilder.then !== "function") return selBuilder;
+              const origThen = selBuilder.then.bind(selBuilder);
+              selBuilder.then = function(resolve, reject) {
+                return origThen(res => {
+                  if (res && res.data) res.data = normalizeKendalaData(res.data);
+                  return resolve ? resolve(res) : res;
+                }, reject);
+              };
+              return selBuilder;
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === "function" ? val.bind(target) : val;
+        }
+      });
+    };
+
+    wrappedFrom.__kendalaFixWrapped = true;
+    client.from = wrappedFrom;
+  }
+
+  hookResilientMutation();
+  hookSupabaseClientFrom();
+
+  // Pastikan tetap terpasang jika supabaseClient diinisialisasi belakangan
+  let retryAttachCount = 0;
+  const attachWatcher = setInterval(() => {
+    retryAttachCount++;
+    hookResilientMutation();
+    hookSupabaseClientFrom();
+    if (retryAttachCount >= 20) clearInterval(attachWatcher);
+  }, 500);
+})();
+// <<< END DIGENARA KENDALA EVALUASI SCHEMA-FIX PATCH <<<
+</script>
 </body>
 </html>
