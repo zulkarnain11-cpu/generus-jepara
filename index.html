@@ -3972,7 +3972,7 @@ adminEventSubTab: "absensi",
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <div class="flex flex-wrap items-center gap-2">
-                  <h3 class="font-extrabold text-slate-900 text-sm sm:text-base">👨‍🏫 Data dan Foto Guru Pengajar / MT</h3>
+                  <h3 class="font-extrabold text-slate-900 text-sm sm:text-base">👨🏫 Data dan Foto Guru Pengajar / MT</h3>
                   <span class="px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-extrabold">
                     🔗 Terintegrasi ke Admin Daerah
                   </span>
@@ -3989,7 +3989,7 @@ adminEventSubTab: "absensi",
 
             ${myGurus.length === 0 ? `
               <div class="p-6 rounded-2xl bg-slate-50 border border-dashed border-slate-300 text-center space-y-2">
-                <div class="text-3xl">👨‍🏫</div>
+                <div class="text-3xl">👨🏫</div>
                 <div class="text-xs sm:text-sm font-bold text-slate-700">Belum ada data Guru Pengajar / MT yang ditambahkan</div>
                 <p class="text-xs text-slate-500">Klik tombol <strong>+ Tambah Guru / MT</strong> untuk mengisi nama, kategori (Guru Pengajar / MT), dan foto.</p>
               </div>
@@ -7082,7 +7082,7 @@ adminEventSubTab: "absensi",
       {
         value: "Orang Tua / Wali Santri",
         badgeClass: "bg-amber-100 text-amber-950 border-amber-200",
-        icon: "👨‍👩‍👧",
+        icon: "👨👩👧",
         placeholder: "Contoh: Kurangnya dukungan orang tua memantau kehadiran & muroja'ah anak di rumah...",
         presets: [
           "Kurangnya perhatian orang tua terhadap kehadiran anak saat pengajian",
@@ -7093,7 +7093,7 @@ adminEventSubTab: "absensi",
       {
         value: "Tenaga Pengajar / Guru / MT",
         badgeClass: "bg-sky-100 text-sky-950 border-sky-200",
-        icon: "👨‍🏫",
+        icon: "👨🏫",
         placeholder: "Contoh: Keterbatasan jumlah tenaga pengajar/MT atau jadwal mengajar bentrok...",
         presets: [
           "Keterbatasan jumlah tenaga pengajar / MT dibanding jumlah kelas",
@@ -7859,7 +7859,7 @@ adminEventSubTab: "absensi",
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <div class="flex flex-wrap items-center gap-2">
-                  <h3 class="text-base sm:text-lg font-extrabold text-slate-900">👨‍🏫 Data & Foto Guru Pengajar / Mubaligh Tugasan (MT)</h3>
+                  <h3 class="text-base sm:text-lg font-extrabold text-slate-900">👨🏫 Data & Foto Guru Pengajar / Mubaligh Tugasan (MT)</h3>
                   <span class="px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-extrabold">
                     🔗 Sinkron dari Beranda Kelompok
                   </span>
@@ -9153,114 +9153,15 @@ END $$;`;
       return presets[themeKey] || presets.emerald_gold;
     }
 
-    function loadEventQRFromLocalCache() {
-      try {
-        if (!Array.isArray(dbStore.event_daerah)) dbStore.event_daerah = [];
-        if (!Array.isArray(dbStore.event_absensi)) dbStore.event_absensi = [];
-        const raw = localStorage.getItem(EVENT_QR_STORAGE_KEY);
-        if (!raw) return;
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed?.event_daerah)) {
-          dbStore.event_daerah = parsed.event_daerah;
-        }
-        if (Array.isArray(parsed?.event_absensi)) {
-          dbStore.event_absensi = parsed.event_absensi;
-        }
-      } catch (e) {}
-    }
+    function loadEventQRFromLocalCache() { return null; }
 
-    function saveEventQRToLocalCache() {
-      try {
-        localStorage.setItem(
-          EVENT_QR_STORAGE_KEY,
-          JSON.stringify({
-            event_daerah: dbStore.event_daerah || [],
-            event_absensi: dbStore.event_absensi || []
-          })
-        );
-      } catch (e) {}
-    }
+    function saveEventQRToLocalCache() { return null; }
 
-    function setupEventQRRealtimeSubscription() {
-      if (typeof isLiveSupabase === "undefined" || !isLiveSupabase || typeof supabaseClient === "undefined" || !supabaseClient) return;
-      if (eventQrRealtimeChannel) return;
-      try {
-        eventQrRealtimeChannel = supabaseClient
-          .channel("digenara-event-qr-realtime")
-          .on("postgres_changes", { event: "*", schema: "public", table: "event_daerah" }, async () => {
-            await syncEventQRFromSupabase(true);
-          })
-          .on("postgres_changes", { event: "*", schema: "public", table: "event_absensi" }, async () => {
-            await syncEventQRFromSupabase(true);
-          })
-          .subscribe();
-      } catch (e) {}
-    }
+    function setupEventQRRealtimeSubscription() { return null; }
 
-    async function syncEventQRFromSupabase(shouldRefreshUI = false) {
-      loadEventQRFromLocalCache();
-      if (typeof isLiveSupabase === "undefined" || !isLiveSupabase || typeof supabaseClient === "undefined" || !supabaseClient) {
-        return false;
-      }
-      if (eventQrSyncInProgress) return false;
-      eventQrSyncInProgress = true;
-      try {
-        const [resEv, resAbs] = await Promise.all([
-          supabaseClient.from("event_daerah").select("*").order("tanggal", { ascending: false }),
-          supabaseClient.from("event_absensi").select("*").order("waktu_scan", { ascending: false })
-        ]);
+    async function syncEventQRFromSupabase() { return null; }
 
-        if (resEv.error || resAbs.error) {
-          return false;
-        }
-
-        if (Array.isArray(resEv.data)) {
-          // Gabungkan data cloud dengan data lokal yang mungkin belum terkirim
-          const cloudEvIds = new Set(resEv.data.map(x => x.id));
-          const localOnlyEv = (dbStore.event_daerah || []).filter(x => !cloudEvIds.has(x.id));
-          for (const item of localOnlyEv) {
-            await supabaseClient.from("event_daerah").upsert(item, { onConflict: "id" });
-          }
-          dbStore.event_daerah = [...localOnlyEv, ...resEv.data];
-        }
-        if (Array.isArray(resAbs.data)) {
-          const cloudAbsKeys = new Set(resAbs.data.map(x => `${x.event_id}::${x.peserta_id}`));
-          const localOnlyAbs = (dbStore.event_absensi || []).filter(x => !cloudAbsKeys.has(`${x.event_id}::${x.peserta_id}`));
-          for (const item of localOnlyAbs) {
-            await supabaseClient.from("event_absensi").upsert(item, { onConflict: "event_id,peserta_id" });
-          }
-          dbStore.event_absensi = [...localOnlyAbs, ...resAbs.data];
-        }
-
-        saveEventQRToLocalCache();
-        setupEventQRRealtimeSubscription();
-
-        if (shouldRefreshUI) {
-          if (appState.adminEventScannerActive) {
-            refreshEventAbsensiLivePanels();
-          } else if (typeof renderApp === "function") {
-            renderApp();
-          }
-        }
-        return true;
-      } catch (e) {
-        return false;
-      } finally {
-        eventQrSyncInProgress = false;
-      }
-    }
-
-    async function manualSyncEventQRNow() {
-      if (typeof isLiveSupabase === "undefined" || !isLiveSupabase || typeof supabaseClient === "undefined" || !supabaseClient) {
-        if (typeof showToast === "function") showToast("Aplikasi sedang dalam mode lokal (offline). Pastikan Supabase terhubung.", "warning");
-        return;
-      }
-      if (typeof showToast === "function") showToast("🔄 Menyinkronkan data Event & Absensi QR dengan Cloud...", "info");
-      const ok = await syncEventQRFromSupabase(true);
-      if (ok && typeof showToast === "function") {
-        showToast("✅ Data Event & Absensi QR berhasil disinkronkan!", "success");
-      }
-    }
+    async function manualSyncEventQRNow() { return null; }
 
     loadEventQRFromLocalCache();
 
@@ -11391,6 +11292,97 @@ window.DIGENARA_EVENT_QR = {
   }, 500);
 })();
 // <<< END DIGENARA KENDALA EVALUASI SCHEMA-FIX PATCH <<<
+
+// [DIGENARA_HIDE_EVENT_QR_GUARD_START]
+// ============================================================================
+// ISOLATOR BILAH EVENT QR (NON-DESTRUKTIF — KARTU GENERUS TETAP UTUH)
+// ============================================================================
+(function isolateEventQRTabSafely() {
+  if (window.__digenaraEventQrIsolated) return;
+  window.__digenaraEventQrIsolated = true;
+
+  const KARTU_SAFE_RE = /kartu[\s_-]*generus|kartugenerus|kartu[\s_-]*peserta|cetak[\s_-]*kartu/i;
+  const EVENT_QR_TAB_RE = /^(event_qr|event-qr|absensi_qr|event_daerah)$/i;
+  const EVENT_QR_LABEL_RE = /(event\s*&\s*absensi\s*qr|absensi\s*qr\s*event|bilah\s*event\s*qr|^event\s*qr$)/i;
+
+  function isProtectedKartuElement(el) {
+    if (!el) return false;
+    const meta = [
+      el.id || '',
+      el.getAttribute('data-tab') || '',
+      el.getAttribute('data-menu') || '',
+      el.getAttribute('onclick') || '',
+      el.textContent || ''
+    ].join(' ');
+    return KARTU_SAFE_RE.test(meta);
+  }
+
+  function hideEventQRNavigationItems() {
+    try {
+      const candidates = document.querySelectorAll('[data-tab], [data-menu], [onclick], button, a, .nav-item, .menu-item, .sidebar-item, .tab-btn');
+      candidates.forEach(function(el) {
+        if (isProtectedKartuElement(el)) return;
+        const dataTab = (el.getAttribute('data-tab') || el.getAttribute('data-menu') || '').trim();
+        const onClickAttr = el.getAttribute('onclick') || '';
+        const labelText = (el.textContent || '').replace(/\s+/g, ' ').trim();
+
+        const matchAttr = EVENT_QR_TAB_RE.test(dataTab) || /['\x22](event_qr|event-qr|absensi_qr)['\x22]/i.test(onClickAttr);
+        const matchText = labelText.length > 0 && labelText.length <= 45 && EVENT_QR_LABEL_RE.test(labelText);
+
+        if (matchAttr || matchText) {
+          el.style.setProperty('display', 'none', 'important');
+          el.setAttribute('aria-hidden', 'true');
+        }
+      });
+
+      if (typeof appState !== 'undefined' && appState && EVENT_QR_TAB_RE.test(String(appState.activeTab || ''))) {
+        appState.activeTab = 'dashboard';
+        if (typeof renderApp === 'function') {
+          setTimeout(function() { renderApp(); }, 0);
+        }
+      }
+    } catch (e) {}
+  }
+
+  function wrapTabSwitcher() {
+    ['switchTab', 'setActiveTab', 'navigateTab', 'openTab'].forEach(function(fnName) {
+      if (typeof window[fnName] === 'function' && !window[fnName].__eventQrGuarded) {
+        const orig = window[fnName];
+        const wrapped = function(tabId) {
+          if (EVENT_QR_TAB_RE.test(String(tabId || ''))) return;
+          return orig.apply(this, arguments);
+        };
+        wrapped.__eventQrGuarded = true;
+        window[fnName] = wrapped;
+      }
+    });
+  }
+
+  hideEventQRNavigationItems();
+  wrapTabSwitcher();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function() {
+      hideEventQRNavigationItems();
+      wrapTabSwitcher();
+    });
+  }
+  const obs = new MutationObserver(function() { hideEventQRNavigationItems(); });
+  if (document.body) {
+    obs.observe(document.body, { childList: true, subtree: true });
+  } else {
+    window.addEventListener('DOMContentLoaded', function() {
+      if (document.body) obs.observe(document.body, { childList: true, subtree: true });
+    });
+  }
+})();
+
+// Stub aman agar tidak terjadi ReferenceError bila tombol lama memanggil fungsi Event QR:
+if (typeof window.loadEventQRFromLocalCache !== 'function') { window.loadEventQRFromLocalCache = function() { return null; }; }
+if (typeof window.saveEventQRToLocalCache !== 'function') { window.saveEventQRToLocalCache = function() { return null; }; }
+if (typeof window.setupEventQRRealtimeSubscription !== 'function') { window.setupEventQRRealtimeSubscription = function() { return null; }; }
+if (typeof window.syncEventQRFromSupabase !== 'function') { window.syncEventQRFromSupabase = function() { return null; }; }
+if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQRNow = function() { return null; }; }
+// [DIGENARA_HIDE_EVENT_QR_GUARD_END]
 </script>
 </body>
 </html>
