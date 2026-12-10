@@ -11504,9 +11504,14 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
       const idStr = String(item.id);
       if (deletedSet.has(idStr)) return;
       const prev = map.get(idStr) || {};
+      const dateRef = String(item.tanggal || prev.tanggal || item.created_at || prev.created_at || "");
+      const parsedYear = parseInt(dateRef.slice(0, 4), 10);
+      const parsedMonth = parseInt(dateRef.slice(5, 7), 10);
       const merged = {
         ...prev,
         ...item,
+        tahun: item.tahun || prev.tahun || (!isNaN(parsedYear) ? parsedYear : new Date().getFullYear()),
+        bulan: item.bulan || prev.bulan || (!isNaN(parsedMonth) ? parsedMonth : (new Date().getMonth() + 1)),
         foto_url: item.foto_url || prev.foto_url || "",
         resolved_url: item.resolved_url || prev.resolved_url || "",
         created_at: item.created_at || prev.created_at || (item.tanggal ? `${item.tanggal}T08:00:00.000Z` : new Date().toISOString())
@@ -11556,6 +11561,7 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
     const ymPrefix = `${year}-${String(month).padStart(2, "0")}`;
     return list.filter((d) => {
       if (!d || d.kelompok_id !== userId) return false;
+      if (Number(d.tahun) === Number(year) && Number(d.bulan) === Number(month)) return true;
       const tgl = String(d.tanggal || d.created_at || "");
       return tgl.startsWith(ymPrefix);
     }).length;
@@ -11637,6 +11643,8 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
       const newRecord = {
         id: dokId,
         kelompok_id: uid,
+        tahun: targetYear,
+        bulan: targetMonth,
         tanggal,
         keterangan,
         foto_url: finalFotoUrl,
@@ -11644,7 +11652,11 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
       };
 
       if (typeof isLiveSupabase !== "undefined" && isLiveSupabase && typeof supabaseClient !== "undefined" && supabaseClient && !appState.isOfflineMode) {
-        const ins = await resilientSupabaseMutation("dokumentasi_kegiatan", "insert", newRecord);
+        let ins = await resilientSupabaseMutation("dokumentasi_kegiatan", "insert", newRecord);
+        if (ins && ins.error && String(ins.error.message || "").toLowerCase().includes("tahun")) {
+          const { tahun, ...recordWithoutTahun } = newRecord;
+          ins = await resilientSupabaseMutation("dokumentasi_kegiatan", "insert", recordWithoutTahun);
+        }
         if (ins && ins.error) {
           if (typeof showToast === "function") showToast("Gagal menyimpan dokumentasi ke server: " + ins.error.message, "error");
           return;
@@ -11752,7 +11764,10 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
       const ymPrefix = `${selYear}-${String(selMonth).padStart(2, "0")}`;
 
       const displayedPhotos = filterMode === "MONTH"
-        ? allMyPhotos.filter((d) => String(d.tanggal || d.created_at || "").startsWith(ymPrefix))
+        ? allMyPhotos.filter((d) => {
+            if (Number(d.tahun) === Number(selYear) && Number(d.bulan) === Number(selMonth)) return true;
+            return String(d.tanggal || d.created_at || "").startsWith(ymPrefix);
+          })
         : allMyPhotos;
 
       const todayStr = new Date().toISOString().slice(0, 10);
