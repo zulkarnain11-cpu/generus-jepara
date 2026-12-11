@@ -13082,5 +13082,2059 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
 })();
 </script>
 <!-- END DIGENARA_AUTO_PATCH_V2 -->
+
+<!-- DIGENARA-EXTENSION-PATCH-V2-BEGIN -->
+<script>
+(function initDigenaraExtensionV2() {
+  if (window.__DIGENARA_PATCH_V2_LOADED__) return;
+  window.__DIGENARA_PATCH_V2_LOADED__ = true;
+
+  // --------------------------------------------------------------------------
+  // 0. HELPER & KONSTANTA DASAR AMAN
+  // --------------------------------------------------------------------------
+  const MAX_PHOTOS_PER_MONTH_LIMIT = 60;
+  const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+  const DOK_SAFE_CACHE_KEY = "DIGENARA_DOK_SAFE_CACHE_V2";
+  const DOK_DELETED_IDS_KEY = "DIGENARA_DOK_DELETED_IDS_V1";
+
+  if (typeof APP_CONFIG !== "undefined" && APP_CONFIG) {
+    APP_CONFIG.MAX_PHOTOS_PER_MONTH = MAX_PHOTOS_PER_MONTH_LIMIT;
+  }
+
+  function safeEsc(str) {
+    if (typeof escapeHTML === "function") return escapeHTML(str);
+    return String(str == null ? "" : str).replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;"
+    }[c]));
+  }
+
+  function isValidUuidStr(id) {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(id || ""));
+  }
+
+  function getDeletedDokIdsSet() {
+    try {
+      const raw = localStorage.getItem(DOK_DELETED_IDS_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return new Set(Array.isArray(arr) ? arr : []);
+    } catch (e) {
+      return new Set();
+    }
+  }
+
+  function markDokIdDeleted(id) {
+    if (!id) return;
+    try {
+      const set = getDeletedDokIdsSet();
+      set.add(String(id));
+      localStorage.setItem(DOK_DELETED_IDS_KEY, JSON.stringify(Array.from(set).slice(-500)));
+    } catch (e) {}
+  }
+
+  function getDokumentasiPhotoUrl(item) {
+    if (!item) return "";
+    const raw = item.resolved_url || item.foto_url || item.url || "";
+    if (!raw) return "";
+    if (/^(data:|https?:\/\/|blob:)/i.test(raw)) return raw;
+    if (typeof supabaseClient !== "undefined" && supabaseClient && typeof APP_CONFIG !== "undefined") {
+      const pub = supabaseClient.storage.from(APP_CONFIG.STORAGE_BUCKET).getPublicUrl(raw);
+      if (pub && pub.data && pub.data.publicUrl) return pub.data.publicUrl;
+    }
+    return raw;
+  }
+
+  // --------------------------------------------------------------------------
+  // 1. PROTEKSI FOTO DOKUMENTASI (ANTI-WIPE MERGE) & KUOTA 60 FOTO / BULAN
+  // --------------------------------------------------------------------------
+  function loadDokumentasiSafeCache() {
+    try {
+      const raw = localStorage.getItem(DOK_SAFE_CACHE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function saveDokumentasiSafeCache(list) {
+    if (!Array.isArray(list)) return;
+    try {
+      const deletedSet = getDeletedDokIdsSet();
+      const compact = list
+        .filter((item) => item && item.id && !deletedSet.has(String(item.id)))
+        .slice(0, 600)
+        .map((item) => {
+          const clean = { ...item };
+          if (clean.resolved_url && /^https?:\/\//i.test(clean.resolved_url)) {
+            clean.foto_url = clean.resolved_url;
+          }
+          delete clean.resolved_url;
+          if (clean.foto_url && clean.foto_url.startsWith("data:") && clean.foto_url.length > 180000) {
+            return null;
+          }
+          return clean;
+        })
+        .filter(Boolean);
+      localStorage.setItem(DOK_SAFE_CACHE_KEY, JSON.stringify(compact));
+    } catch (e) {}
+  }
+
+  window.mergeDokumentasiRecords = function mergeDokumentasiRecords(listA, listB) {
+    const deletedSet = getDeletedDokIdsSet();
+    const map = new Map();
+    [...(Array.isArray(listB) ? listB : []), ...(Array.isArray(listA) ? listA : [])].forEach((item) => {
+      if (!item || !item.id) return;
+      const idStr = String(item.id);
+      if (deletedSet.has(idStr)) return;
+      const prev = map.get(idStr) || {};
+      const merged = {
+        ...prev,
+        ...item,
+        foto_url: item.foto_url || prev.foto_url || "",
+        resolved_url: item.resolved_url || prev.resolved_url || "",
+        created_at: item.created_at || prev.created_at || (item.tanggal ? `${item.tanggal}T08:00:00.000Z` : new Date().toISOString())
+      };
+      map.set(idStr, merged);
+    });
+    const result = Array.from(map.values()).sort((a, b) => {
+      const ta = new Date(a.created_at || a.tanggal || 0).getTime();
+      const tb = new Date(b.created_at || b.tanggal || 0).getTime();
+      return tb - ta;
+    });
+    saveDokumentasiSafeCache(result);
+    return result;
+  };
+
+  if (typeof dbStore !== "undefined" && dbStore) {
+    dbStore.dokumentasi_kegiatan = mergeDokumentasiRecords(
+      dbStore.dokumentasi_kegiatan || [],
+      loadDokumentasiSafeCache()
+    );
+  }
+
+  window.recoverPreviousDokumentasiPhotos = async function recoverPreviousDokumentasiPhotos(silent = true) {
+    try {
+      const cached = loadDokumentasiSafeCache();
+      if (cached.length > 0 && typeof dbStore !== "undefined") {
+        dbStore.dokumentasi_kegiatan = mergeDokumentasiRecords(dbStore.dokumentasi_kegiatan || [], cached);
+      }
+      if (typeof isLiveSupabase !== "undefined" && isLiveSupabase && typeof supabaseClient !== "undefined" && supabaseClient && !appState.isOfflineMode) {
+        const { data } = await supabaseClient
+          .from("dokumentasi_kegiatan")
+          .select("*")
+          .order("tanggal", { ascending: false })
+          .limit(500);
+        if (Array.isArray(data) && data.length > 0) {
+          dbStore.dokumentasi_kegiatan = mergeDokumentasiRecords(dbStore.dokumentasi_kegiatan || [], data);
+        }
+      }
+      if (!silent && typeof renderApp === "function") {
+        renderApp();
+      }
+    } catch (e) {}
+  };
+
+  function getUserMonthlyPhotoCount(userId, year, month) {
+    const list = Array.isArray(dbStore.dokumentasi_kegiatan) ? dbStore.dokumentasi_kegiatan : [];
+    const ymPrefix = `${year}-${String(month).padStart(2, "0")}`;
+    return list.filter((d) => {
+      if (!d || d.kelompok_id !== userId) return false;
+      if (Number(d.tahun) === Number(year) && Number(d.bulan) === Number(month)) return true;
+      const tgl = String(d.tanggal || d.created_at || "");
+      return tgl.startsWith(ymPrefix);
+    }).length;
+  }
+
+  window.openDokumentasiPhotoModal = function openDokumentasiPhotoModal(dokId) {
+    const item = (dbStore.dokumentasi_kegiatan || []).find((d) => String(d.id) === String(dokId));
+    if (!item || typeof openModal !== "function") return;
+    const url = getDokumentasiPhotoUrl(item);
+    const kelName = typeof getKelompokName === "function" ? getKelompokName(item.kelompok_id) : "Kelompok";
+    const desaName = typeof getKelompokDesa === "function" ? getKelompokDesa(item.kelompok_id) : "";
+    openModal(
+      `Dokumentasi Kegiatan • ${kelName}`,
+      `
+        <div class="space-y-3">
+          ${url ? `<img src="${safeEsc(url)}" alt="Dokumentasi" class="w-full max-h-[65vh] object-contain rounded-2xl bg-slate-900 border border-slate-200" />` : ""}
+          <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-1">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span class="font-extrabold text-emerald-800">📍 ${safeEsc(kelName)}${desaName ? ` (${safeEsc(desaName)})` : ""}</span>
+              <span class="text-slate-500 font-semibold">📅 ${safeEsc(typeof formatTanggalID === "function" ? formatTanggalID(item.tanggal) : (item.tanggal || "-"))}</span>
+            </div>
+            <p class="text-xs sm:text-sm text-slate-700 font-medium pt-1">${safeEsc(item.keterangan || "Kegiatan pembinaan generasi penerus.")}</p>
+          </div>
+        </div>
+      `,
+      `<button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-800 text-white text-xs font-bold">Tutup</button>`,
+      "max-w-2xl"
+    );
+  };
+
+  window.handlePatchedUploadDokumentasi = async function handlePatchedUploadDokumentasi(e) {
+    e.preventDefault();
+    if (!appState.currentUser || appState.currentUser.role !== "user") return;
+
+    const uid = appState.currentUser.id;
+    const fileInput = document.getElementById("dokFotoInput");
+    const tglInput = document.getElementById("dokTanggalInput");
+    const ketInput = document.getElementById("dokKeteranganInput");
+
+    const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+    if (!file) {
+      if (typeof showToast === "function") showToast("Pilih foto kegiatan terlebih dahulu.", "warning");
+      return;
+    }
+
+    const tanggal = (tglInput && tglInput.value) || new Date().toISOString().slice(0, 10);
+    const keterangan = (ketInput && ketInput.value.trim()) || "Dokumentasi Kegiatan Pembinaan";
+    const [yStr, mStr] = tanggal.split("-");
+    const targetYear = parseInt(yStr, 10) || appState.selectedYear || new Date().getFullYear();
+    const targetMonth = parseInt(mStr, 10) || appState.selectedMonth || (new Date().getMonth() + 1);
+
+    const currentMonthCount = getUserMonthlyPhotoCount(uid, targetYear, targetMonth);
+    if (currentMonthCount >= MAX_PHOTOS_PER_MONTH_LIMIT) {
+      if (typeof showToast === "function") {
+        showToast(`Kuota bulan ini penuh (maksimal ${MAX_PHOTOS_PER_MONTH_LIMIT} foto/bulan).`, "warning");
+      }
+      return;
+    }
+
+    try {
+      const { blob, dataUrl } = await compressImageFile(file);
+      let finalFotoUrl = dataUrl;
+      const nowIso = new Date().toISOString();
+      const dokId = typeof generateUUID === "function" ? generateUUID() : `dok_${Date.now()}`;
+
+      if (typeof isLiveSupabase !== "undefined" && isLiveSupabase && typeof supabaseClient !== "undefined" && supabaseClient && !appState.isOfflineMode) {
+        const storagePath = `${uid}/dok_${Date.now()}.jpg`;
+        const up = await supabaseClient.storage
+          .from(APP_CONFIG.STORAGE_BUCKET)
+          .upload(storagePath, blob, { contentType: "image/jpeg", upsert: true });
+        if (!up.error) {
+          const pub = supabaseClient.storage.from(APP_CONFIG.STORAGE_BUCKET).getPublicUrl(storagePath);
+          if (pub && pub.data && pub.data.publicUrl) {
+            finalFotoUrl = pub.data.publicUrl;
+          }
+        }
+      }
+
+      const newRecord = {
+        id: dokId,
+        kelompok_id: uid,
+        bulan: targetMonth,
+        tahun: targetYear,
+        tanggal,
+        keterangan,
+        foto_url: finalFotoUrl,
+        created_at: nowIso
+      };
+
+      if (typeof isLiveSupabase !== "undefined" && isLiveSupabase && typeof supabaseClient !== "undefined" && supabaseClient && !appState.isOfflineMode) {
+        let ins = await resilientSupabaseMutation("dokumentasi_kegiatan", "insert", newRecord);
+        if (ins && ins.error && String(ins.error.message || "").toLowerCase().includes("tahun")) {
+          const { tahun, ...recordWithoutTahun } = newRecord;
+          ins = await resilientSupabaseMutation("dokumentasi_kegiatan", "insert", recordWithoutTahun);
+        }
+        if (ins && ins.error) {
+          if (typeof showToast === "function") showToast("Gagal menyimpan dokumentasi ke server: " + ins.error.message, "error");
+          return;
+        }
+        if (typeof broadcastRealtimeEvent === "function") {
+          broadcastRealtimeEvent("new_dokumentasi", newRecord);
+        }
+      }
+
+      dbStore.dokumentasi_kegiatan = mergeDokumentasiRecords(
+        [{ ...newRecord, resolved_url: finalFotoUrl }],
+        dbStore.dokumentasi_kegiatan || []
+      );
+      if (typeof saveLocalDb === "function") saveLocalDb();
+
+      if (fileInput) fileInput.value = "";
+      if (ketInput) ketInput.value = "";
+
+      if (typeof showToast === "function") {
+        showToast("Foto dokumentasi berhasil diunggah & tampil di Berita Kegiatan Beranda (24 jam)!", "success");
+      }
+      if (typeof logActivity === "function") {
+        logActivity("Unggah Dokumentasi Kegiatan", `${keterangan} (${tanggal})`);
+      }
+      if (typeof renderApp === "function") renderApp();
+    } catch (err) {
+      if (typeof showToast === "function") showToast("Gagal mengunggah foto: " + (err.message || err), "error");
+    }
+  };
+
+  window.deleteDokumentasiItem = function patchedDeleteDokumentasiItem(dokId) {
+    const target = (dbStore.dokumentasi_kegiatan || []).find((d) => String(d.id) === String(dokId));
+    if (!target) {
+      if (typeof showToast === "function") showToast("Foto tidak ditemukan atau sudah terhapus.", "info");
+      return;
+    }
+
+    const executeDelete = async () => {
+      try {
+        markDokIdDeleted(dokId);
+
+        if (typeof isLiveSupabase !== "undefined" && isLiveSupabase && typeof supabaseClient !== "undefined" && supabaseClient && !appState.isOfflineMode) {
+          if (isValidUuidStr(dokId)) {
+            await resilientSupabaseMutation("dokumentasi_kegiatan", "delete", null, { id: dokId });
+          }
+          const rawUrl = String(target.foto_url || "");
+          if (rawUrl && !rawUrl.startsWith("data:")) {
+            let storagePath = rawUrl;
+            const bucketMarker = `/object/public/${APP_CONFIG.STORAGE_BUCKET}/`;
+            const idx = rawUrl.indexOf(bucketMarker);
+            if (idx !== -1) {
+              storagePath = decodeURIComponent(rawUrl.slice(idx + bucketMarker.length).split("?")[0]);
+            }
+            if (storagePath && !/^https?:\/\//i.test(storagePath)) {
+              try {
+                await supabaseClient.storage.from(APP_CONFIG.STORAGE_BUCKET).remove([storagePath]);
+              } catch (storageErr) {}
+            }
+          }
+        }
+
+        dbStore.dokumentasi_kegiatan = (dbStore.dokumentasi_kegiatan || []).filter(
+          (d) => String(d.id) !== String(dokId)
+        );
+        saveDokumentasiSafeCache(dbStore.dokumentasi_kegiatan);
+        if (typeof saveLocalDb === "function") saveLocalDb();
+
+        if (typeof showToast === "function") showToast("Foto dokumentasi berhasil dihapus.", "info");
+        if (typeof logActivity === "function") {
+          logActivity("Hapus Dokumentasi Kegiatan", target.keterangan || "Foto Dokumentasi");
+        }
+        if (typeof renderApp === "function") renderApp();
+      } catch (err) {
+        if (typeof showToast === "function") showToast("Gagal menghapus foto: " + (err.message || err), "error");
+      }
+    };
+
+    if (typeof confirmDialog === "function") {
+      confirmDialog(
+        "Hapus Foto Dokumentasi?",
+        "Foto ini akan dihapus permanen dari galeri dokumentasi dan Berita Kegiatan Beranda.",
+        executeDelete,
+        "Hapus Foto",
+        true
+      );
+    } else {
+      executeDelete();
+    }
+  };
+
+  if (typeof deleteDokumentasiItem !== "undefined") {
+    deleteDokumentasiItem = window.deleteDokumentasiItem;
+  }
+
+  if (typeof renderUserDokumentasiTab === "function") {
+    renderUserDokumentasiTab = function patchedRenderUserDokumentasiTab() {
+      const uid = appState.currentUser.id;
+      const selYear = appState.selectedYear || new Date().getFullYear();
+      const selMonth = appState.selectedMonth || (new Date().getMonth() + 1);
+      const filterMode = appState.dokFilterMode || "ALL";
+
+      const allMyPhotos = (dbStore.dokumentasi_kegiatan || []).filter((d) => d && d.kelompok_id === uid);
+      const monthlyCount = getUserMonthlyPhotoCount(uid, selYear, selMonth);
+      const remainingQuota = Math.max(0, MAX_PHOTOS_PER_MONTH_LIMIT - monthlyCount);
+      const ymPrefix = `${selYear}-${String(selMonth).padStart(2, "0")}`;
+
+      const displayedPhotos = filterMode === "MONTH"
+        ? allMyPhotos.filter((d) => (Number(d.tahun) === Number(selYear) && Number(d.bulan) === Number(selMonth)) || String(d.tanggal || d.created_at || "").startsWith(ymPrefix))
+        : allMyPhotos;
+
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const bulanLabel = (typeof NAMA_BULAN !== "undefined" && NAMA_BULAN[selMonth - 1]) || `Bulan ${selMonth}`;
+
+      return `
+        <div class="space-y-5">
+          <!-- Header & Kuota 60 Foto / Bulan -->
+          <div class="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-base sm:text-lg font-extrabold text-slate-900">📸 4. Dokumentasi Kegiatan Kelompok</h2>
+              <p class="text-xs text-slate-500 mt-0.5">
+                Unggah foto kegiatan pembinaan (otomatis tayang 24 jam di <strong>Berita Kegiatan Beranda</strong> seluruh kelompok & tersimpan permanen di sini)
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-extrabold">
+                Kuota ${safeEsc(bulanLabel)} ${selYear}: ${monthlyCount} / ${MAX_PHOTOS_PER_MONTH_LIMIT} Foto (Sisa ${remainingQuota})
+              </span>
+            </div>
+          </div>
+
+          <!-- Form Unggah Foto -->
+          <form onsubmit="handlePatchedUploadDokumentasi(event)" class="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Pilih Foto Kegiatan *</label>
+                <input id="dokFotoInput" type="file" accept="image/*" required
+                  class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-slate-50 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-emerald-700 file:text-white" />
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Tanggal Kegiatan *</label>
+                <input id="dokTanggalInput" type="date" required value="${safeEsc(todayStr)}"
+                  class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm" />
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Keterangan / Judul Kegiatan *</label>
+                <input id="dokKeteranganInput" type="text" required placeholder="Contoh: Pengajian Caberawit & Hafalan Doa"
+                  class="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm" />
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <span class="text-[11px] text-slate-500">Batas unggah maksimal <strong>${MAX_PHOTOS_PER_MONTH_LIMIT} foto per bulan</strong> per akun kelompok.</span>
+              <button type="submit" ${remainingQuota <= 0 ? "disabled" : ""}
+                class="px-5 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs sm:text-sm font-extrabold shadow-sm">
+                ⬆️ Unggah Foto Dokumentasi
+              </button>
+            </div>
+          </form>
+
+          <!-- Filter Galeri -->
+          <div class="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-extrabold text-slate-900 text-sm">
+                Galeri Tersimpan (${displayedPhotos.length} Foto)
+              </div>
+              <div class="flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl">
+                <button type="button" onclick="appState.dokFilterMode='ALL'; renderApp();"
+                  class="px-3 py-1.5 rounded-lg text-xs font-extrabold transition ${filterMode === 'ALL' ? 'bg-white text-emerald-900 shadow-sm' : 'text-slate-600'}">
+                  🖼️ Semua Foto Akun (${allMyPhotos.length})
+                </button>
+                <button type="button" onclick="appState.dokFilterMode='MONTH'; renderApp();"
+                  class="px-3 py-1.5 rounded-lg text-xs font-extrabold transition ${filterMode === 'MONTH' ? 'bg-white text-emerald-900 shadow-sm' : 'text-slate-600'}">
+                  📅 Bulan Ini (${monthlyCount})
+                </button>
+              </div>
+            </div>
+
+            ${displayedPhotos.length === 0 ? `
+              <div class="p-8 rounded-2xl bg-slate-50 border border-dashed border-slate-300 text-center text-slate-400 text-xs sm:text-sm">
+                Belum ada foto dokumentasi pada filter ini.
+              </div>
+            ` : `
+              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                ${displayedPhotos.map((d) => {
+                  const photoUrl = getDokumentasiPhotoUrl(d);
+                  const tglLabel = typeof formatTanggalID === "function" ? formatTanggalID(d.tanggal) : (d.tanggal || "-");
+                  return `
+                    <div class="rounded-2xl border border-slate-200 overflow-hidden bg-slate-50 flex flex-col justify-between shadow-sm">
+                      <div onclick="openDokumentasiPhotoModal('${safeEsc(d.id)}')" class="aspect-video bg-slate-200 overflow-hidden cursor-pointer relative group">
+                        ${photoUrl
+                          ? `<img src="${safeEsc(photoUrl)}" alt="${safeEsc(d.keterangan || "Dokumentasi")}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" />`
+                          : `<div class="w-full h-full flex items-center justify-center text-slate-400 text-xs">Foto tidak tersedia</div>`}
+                      </div>
+                      <div class="p-3.5 space-y-2 flex-1 flex flex-col justify-between">
+                        <div>
+                          <div class="text-[11px] font-bold text-emerald-700">📅 ${safeEsc(tglLabel)}</div>
+                          <p class="text-xs sm:text-sm font-bold text-slate-800 mt-0.5 line-clamp-2">${safeEsc(d.keterangan || "Dokumentasi Kegiatan")}</p>
+                        </div>
+                        <div class="flex items-center justify-between pt-2 border-t border-slate-200/80">
+                          <button type="button" onclick="openDokumentasiPhotoModal('${safeEsc(d.id)}')"
+                            class="text-xs font-bold text-slate-700 hover:text-emerald-700">
+                            🔍 Perbesar
+                          </button>
+                          <button type="button" onclick="deleteDokumentasiItem('${safeEsc(d.id)}')"
+                            class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold">
+                            🗑️ Hapus Foto
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            `}
+          </div>
+        </div>
+      `;
+    };
+    window.renderUserDokumentasiTab = renderUserDokumentasiTab;
+  }
+
+  // --------------------------------------------------------------------------
+  // 2. BERITA KEGIATAN REALTIME HARIAN (BERTAHAN 24 JAM DI BERANDA KELOMPOK)
+  // --------------------------------------------------------------------------
+  function getDokumentasiCreatedMs(item) {
+    if (!item) return 0;
+    if (item.created_at) {
+      const t = new Date(item.created_at).getTime();
+      if (!isNaN(t)) return t;
+    }
+    if (item.tanggal) {
+      const t = new Date(`${item.tanggal}T08:00:00`).getTime();
+      if (!isNaN(t)) return t;
+    }
+    return 0;
+  }
+
+  function formatRemaining24hText(createdMs) {
+    const expiresAt = createdMs + TWENTY_FOUR_HOURS_MS;
+    const remMs = Math.max(0, expiresAt - Date.now());
+    const remHrs = Math.floor(remMs / (60 * 60 * 1000));
+    const remMins = Math.max(1, Math.floor((remMs % (60 * 60 * 1000)) / (60 * 1000)));
+    if (remHrs > 0) return `Sisa ${remHrs} jam ${remMins} mnt di Beranda`;
+    return `Sisa ${remMins} mnt di Beranda`;
+  }
+
+  function getActive24hBeritaKegiatan() {
+    const now = Date.now();
+    const list = Array.isArray(dbStore.dokumentasi_kegiatan) ? dbStore.dokumentasi_kegiatan : [];
+    return list
+      .filter((item) => {
+        if (!item) return false;
+        const createdMs = getDokumentasiCreatedMs(item);
+        if (!createdMs) return false;
+        const ageMs = now - createdMs;
+        return ageMs >= -60000 && ageMs < TWENTY_FOUR_HOURS_MS;
+      })
+      .sort((a, b) => getDokumentasiCreatedMs(b) - getDokumentasiCreatedMs(a));
+  }
+
+  window.renderBeritaKegiatanSection = function renderBeritaKegiatanSection() {
+    const beritaList = getActive24hBeritaKegiatan();
+
+    return `
+      <!-- Berita Kegiatan Harian Realtime (Tayang 24 Jam di Beranda) -->
+      <div class="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5">
+            <span class="relative flex h-3 w-3">
+              <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+              <span class="relative inline-flex rounded-full h-3 w-3 bg-amber-500"></span>
+            </span>
+            <div>
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 class="font-extrabold text-slate-900 text-sm sm:text-base">📰 Berita Kegiatan Hari Ini</h3>
+                <span class="px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-900 text-[10px] font-extrabold">
+                  ⏱️ Update Realtime • Tayang 24 Jam
+                </span>
+              </div>
+              <p class="text-xs text-slate-500 mt-0.5">
+                Liputan foto kegiatan terbaru dari seluruh kelompok (otomatis hilang dari Beranda setelah 24 jam & tetap tersimpan di Menu Dokumentasi)
+              </p>
+            </div>
+          </div>
+          <span class="px-3 py-1 rounded-xl bg-slate-100 text-slate-700 text-xs font-extrabold">
+            ${beritaList.length} Berita Aktif
+          </span>
+        </div>
+
+        ${beritaList.length === 0 ? `
+          <div class="p-6 rounded-2xl bg-slate-50 border border-dashed border-slate-300 text-center space-y-1.5">
+            <div class="text-2xl">📰</div>
+            <div class="text-xs sm:text-sm font-bold text-slate-700">Belum ada berita kegiatan dalam 24 jam terakhir</div>
+            <p class="text-xs text-slate-500">Unggah foto melalui menu <strong>4. Dokumentasi</strong> untuk menampilkannya secara otomatis di Beranda seluruh kelompok selama 24 jam.</p>
+          </div>
+        ` : `
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            ${beritaList.slice(0, 12).map((item) => {
+              const photoUrl = getDokumentasiPhotoUrl(item);
+              const kelName = typeof getKelompokName === "function" ? getKelompokName(item.kelompok_id) : "Kelompok";
+              const desaName = typeof getKelompokDesa === "function" ? getKelompokDesa(item.kelompok_id) : "";
+              const createdMs = getDokumentasiCreatedMs(item);
+              const remLabel = formatRemaining24hText(createdMs);
+              const relTime = typeof formatRelativeTimeWIB === "function" ? formatRelativeTimeWIB(item.created_at) : "Hari ini";
+              return `
+                <article onclick="openDokumentasiPhotoModal('${safeEsc(item.id)}')"
+                  class="rounded-2xl border border-slate-200 overflow-hidden bg-slate-50/70 hover:bg-white hover:shadow-md transition cursor-pointer flex flex-col justify-between group">
+                  <div>
+                    <div class="aspect-video bg-slate-200 overflow-hidden relative">
+                      ${photoUrl
+                        ? `<img src="${safeEsc(photoUrl)}" alt="${safeEsc(item.keterangan || "Berita Kegiatan")}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" />`
+                        : `<div class="w-full h-full flex items-center justify-center text-slate-400 text-xs">Foto Kegiatan</div>`}
+                      <span class="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-slate-900/80 text-white text-[10px] font-extrabold backdrop-blur-sm">
+                        📍 ${safeEsc(kelName)}${desaName && desaName !== "Belum Diatur" ? ` • ${safeEsc(desaName)}` : ""}
+                      </span>
+                    </div>
+                    <div class="p-3.5 space-y-1.5">
+                      <div class="flex items-center justify-between gap-2 text-[10px] font-bold">
+                        <span class="text-emerald-700">🕒 ${safeEsc(relTime)}</span>
+                        <span class="px-2 py-0.5 rounded-md bg-amber-100 text-amber-950">${safeEsc(remLabel)}</span>
+                      </div>
+                      <h4 class="font-extrabold text-slate-900 text-xs sm:text-sm line-clamp-2">
+                        ${safeEsc(item.keterangan || "Kegiatan Pembinaan Generus")}
+                      </h4>
+                    </div>
+                  </div>
+                </article>
+              `;
+            }).join("")}
+          </div>
+        `}
+      </div>
+    `;
+  };
+
+  // --------------------------------------------------------------------------
+  // 4. DATA & FOTO GURU PENGAJAR / MT (100% SINKRON KELOMPOK <-> VIEWER ADMIN)
+  // --------------------------------------------------------------------------
+  const GURU_EXTRA_CACHE_KEY = "DIGENARA_GURU_EXTRA_V1";
+  const GURU_SAFE_CACHE_KEY = "DIGENARA_GURU_SAFE_CACHE_V2";
+  const GURU_DELETED_IDS_KEY = "DIGENARA_GURU_DELETED_IDS_V1";
+  const ASAL_TAG_REGEX = /\s*\[Asal:\s*([^\]]+)\]\s*/i;
+  const guruSignedUrlCache = new Map();
+
+  function getDeletedGuruIdsSet() {
+    try {
+      const raw = localStorage.getItem(GURU_DELETED_IDS_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return new Set(Array.isArray(arr) ? arr.map(String) : []);
+    } catch (e) {
+      return new Set();
+    }
+  }
+
+  function markGuruIdDeleted(guruId) {
+    if (!guruId) return;
+    try {
+      const set = getDeletedGuruIdsSet();
+      set.add(String(guruId));
+      localStorage.setItem(GURU_DELETED_IDS_KEY, JSON.stringify(Array.from(set).slice(-500)));
+    } catch (e) {}
+  }
+
+  function loadGuruExtraCache() {
+    try {
+      const raw = localStorage.getItem(GURU_EXTRA_CACHE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function saveGuruExtraField(guruId, daerahAsal) {
+    if (!guruId) return;
+    try {
+      const map = loadGuruExtraCache();
+      map[guruId] = {
+        ...(map[guruId] || {}),
+        daerah_asal: String(daerahAsal || "").trim()
+      };
+      localStorage.setItem(GURU_EXTRA_CACHE_KEY, JSON.stringify(map));
+    } catch (e) {}
+  }
+
+  function removeGuruExtraField(guruId) {
+    if (!guruId) return;
+    try {
+      const map = loadGuruExtraCache();
+      if (map[guruId]) {
+        delete map[guruId];
+        localStorage.setItem(GURU_EXTRA_CACHE_KEY, JSON.stringify(map));
+      }
+    } catch (e) {}
+  }
+
+  function loadGuruSafeCache() {
+    try {
+      const raw = localStorage.getItem(GURU_SAFE_CACHE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function saveGuruSafeCache(list) {
+    if (!Array.isArray(list)) return;
+    try {
+      const deletedSet = getDeletedGuruIdsSet();
+      const compact = list
+        .filter((item) => item && item.nama_guru && !deletedSet.has(String(item.id || "")))
+        .slice(0, 1200)
+        .map((item) => {
+          const clean = { ...item };
+          if (clean.resolved_foto_url && /^https?:\/\//i.test(clean.resolved_foto_url)) {
+            clean.foto_url = clean.resolved_foto_url;
+          }
+          delete clean.resolved_foto_url;
+          if (clean.foto_url && clean.foto_url.startsWith("data:") && clean.foto_url.length > 180000) {
+            clean.foto_url = "";
+          }
+          return clean;
+        });
+      localStorage.setItem(GURU_SAFE_CACHE_KEY, JSON.stringify(compact));
+    } catch (e) {}
+  }
+
+  function resolveKelompokIdFromAny(rawItem) {
+    if (!rawItem || typeof rawItem !== "object") return "";
+    const directId = String(rawItem.kelompok_id || rawItem.user_id || rawItem.profile_id || "").trim();
+    if (typeof dbStore === "undefined" || !Array.isArray(dbStore.profiles)) return directId;
+
+    if (directId) {
+      const exactProf = dbStore.profiles.find((p) => p && String(p.id) === directId);
+      if (exactProf) return String(exactProf.id);
+
+      const altProf = dbStore.profiles.find(
+        (p) => p && (String(p.user_id || "") === directId || String(p.auth_id || "") === directId)
+      );
+      if (altProf) return String(altProf.id);
+    }
+
+    const rawKelName = String(rawItem.nama_kelompok || rawItem.kelompok || "").trim().toLowerCase();
+    if (rawKelName) {
+      const nameProf = dbStore.profiles.find(
+        (p) => p && String(p.nama_kelompok || "").trim().toLowerCase() === rawKelName
+      );
+      if (nameProf) return String(nameProf.id);
+    }
+
+    return directId;
+  }
+
+  function extractDaerahAsalFromLogs(g) {
+    if (!g || typeof dbStore === "undefined" || !Array.isArray(dbStore.log_aktivitas)) return "";
+    const targetName = String(g.nama_guru || "").trim().toLowerCase();
+    if (!targetName) return "";
+    for (let i = 0; i < dbStore.log_aktivitas.length; i++) {
+      const log = dbStore.log_aktivitas[i];
+      if (!log || log.aksi !== "Simpan Profil Guru/MT") continue;
+      if (g.kelompok_id && log.user_id && String(log.user_id) !== String(g.kelompok_id)) continue;
+      const detail = String(log.detail || "");
+      if (detail.toLowerCase().startsWith(targetName + " (")) {
+        const match = detail.match(/•\s*Asal:\s*([^)]+)\)/i);
+        if (match && match[1]) {
+          return match[1].trim();
+        }
+      }
+    }
+    return "";
+  }
+
+  function normalizeGuruRecord(g) {
+    if (!g || typeof g !== "object") return g;
+    const extraMap = loadGuruExtraCache();
+    const resolvedKelId = resolveKelompokIdFromAny(g);
+    const namaGuru = String(g.nama_guru || g.nama || g.nama_lengkap || "").trim();
+    let rawKelas = String(g.kelas_ampu || g.kelas || "");
+    let extractedAsal = "";
+    const tagMatch = rawKelas.match(ASAL_TAG_REGEX);
+    if (tagMatch && tagMatch[1]) {
+      extractedAsal = tagMatch[1].trim();
+      rawKelas = rawKelas.replace(ASAL_TAG_REGEX, " ").trim();
+    }
+    const finalAsal =
+      String(g.daerah_asal || g.asal_daerah || g.asal || g.daerah || "").trim() ||
+      extractedAsal ||
+      (extraMap[g.id] && extraMap[g.id].daerah_asal) ||
+      extractDaerahAsalFromLogs({ ...g, kelompok_id: resolvedKelId, nama_guru: namaGuru }) ||
+      "";
+    if (finalAsal && g.id) {
+      saveGuruExtraField(g.id, finalAsal);
+    }
+    return {
+      ...g,
+      kelompok_id: resolvedKelId,
+      nama_guru: namaGuru,
+      kategori: String(g.kategori || g.jenis || g.peran || "Guru Pengajar").trim() || "Guru Pengajar",
+      daerah_asal: finalAsal,
+      foto_url: String(g.foto_url || g.foto || g.avatar_url || g.photo_url || "").trim(),
+      kelas_ampu: rawKelas,
+      no_wa: String(g.no_wa || g.telepon || g.hp || "").trim()
+    };
+  }
+
+  function extractNamesFromProfileField(rawVal) {
+    if (!rawVal) return [];
+    if (Array.isArray(rawVal)) {
+      return rawVal
+        .map((item) => {
+          if (typeof item === "string") return { nama_guru: item.trim() };
+          if (item && typeof item === "object") {
+            return {
+              nama_guru: String(item.nama_guru || item.nama || item.nama_lengkap || "").trim(),
+              kategori: String(item.kategori || item.jenis || "Guru Pengajar").trim(),
+              daerah_asal: String(item.daerah_asal || item.asal || "").trim(),
+              foto_url: String(item.foto_url || item.foto || "").trim(),
+              kelas_ampu: String(item.kelas_ampu || "").trim(),
+              no_wa: String(item.no_wa || "").trim()
+            };
+          }
+          return null;
+        })
+        .filter((x) => x && x.nama_guru);
+    }
+
+    const str = String(rawVal).trim();
+    if (!str || str === "-" || str.toLowerCase() === "belum diisi") return [];
+
+    if (str.startsWith("[") && str.endsWith("]")) {
+      try {
+        const parsed = JSON.parse(str);
+        if (Array.isArray(parsed)) return extractNamesFromProfileField(parsed);
+      } catch (e) {}
+    }
+
+    return str
+      .split(/[,;\n|]+/)
+      .map((part) => part.replace(/^\d+[\.\)]\s*/, "").trim())
+      .filter((n) => n && n !== "-" && n.toLowerCase() !== "belum diisi")
+      .map((nama_guru) => ({ nama_guru }));
+  }
+
+  function synthesizeMissingGuruRecords(records) {
+    const baseList = Array.isArray(records) ? [...records] : [];
+    const deletedSet = getDeletedGuruIdsSet();
+    const existingByGroupAndName = new Set();
+
+    baseList.forEach((g) => {
+      if (!g || !g.nama_guru) return;
+      const kId = String(g.kelompok_id || "");
+      existingByGroupAndName.add(`${kId}::${String(g.nama_guru).trim().toLowerCase()}`);
+    });
+
+    // 1. Cek kolom profil kelompok (nama_guru, nama_mt, guru_pengajar, data_guru)
+    if (typeof dbStore !== "undefined" && Array.isArray(dbStore.profiles)) {
+      dbStore.profiles.forEach((prof) => {
+        if (!prof || String(prof.role || "user").toLowerCase() === "admin" || !prof.id) return;
+        const candidates = [
+          ...extractNamesFromProfileField(prof.nama_guru),
+          ...extractNamesFromProfileField(prof.nama_mt).map((x) => ({ ...x, kategori: x.kategori || "Mubaligh Tugasan (MT)" })),
+          ...extractNamesFromProfileField(prof.guru_pengajar),
+          ...extractNamesFromProfileField(prof.data_guru)
+        ];
+
+        candidates.forEach((cand, idx) => {
+          const synthId = `prof_guru_${prof.id}_${idx}_${cand.nama_guru.toLowerCase().replace(/\s+/g, "_")}`;
+          if (deletedSet.has(synthId)) return;
+          const key = `${prof.id}::${cand.nama_guru.toLowerCase()}`;
+          if (existingByGroupAndName.has(key)) return;
+          existingByGroupAndName.add(key);
+
+          let detectedKat = cand.kategori || "Guru Pengajar";
+          if (Array.isArray(dbStore.log_aktivitas)) {
+            const foundLog = dbStore.log_aktivitas.find(
+              (l) =>
+                l &&
+                l.aksi === "Simpan Profil Guru/MT" &&
+                (!l.user_id || String(l.user_id) === String(prof.id)) &&
+                String(l.detail || "").toLowerCase().startsWith(cand.nama_guru.toLowerCase() + " (")
+            );
+            if (foundLog) {
+              if (String(foundLog.detail).includes("Guru Pengajar & MT")) detectedKat = "Guru Pengajar & MT";
+              else if (String(foundLog.detail).includes("Mubaligh Tugasan (MT)")) detectedKat = "Mubaligh Tugasan (MT)";
+            }
+          }
+
+          baseList.push(
+            normalizeGuruRecord({
+              id: synthId,
+              kelompok_id: prof.id,
+              nama_guru: cand.nama_guru,
+              kategori: detectedKat,
+              daerah_asal: cand.daerah_asal || prof.daerah_asal || "",
+              foto_url: cand.foto_url || prof.foto_guru || "",
+              kelas_ampu: cand.kelas_ampu || "",
+              no_wa: cand.no_wa || "",
+              _fromProfileFallback: true,
+              created_at: prof.created_at || new Date().toISOString()
+            })
+          );
+        });
+      });
+    }
+
+    // 2. Cek riwayat log_aktivitas ("Simpan Profil Guru/MT") jika belum ada di tabel guru_pengajar
+    if (typeof dbStore !== "undefined" && Array.isArray(dbStore.log_aktivitas)) {
+      dbStore.log_aktivitas.forEach((log, idx) => {
+        if (!log || log.aksi !== "Simpan Profil Guru/MT" || !log.user_id) return;
+        const detail = String(log.detail || "").trim();
+        const parenIdx = detail.indexOf(" (");
+        if (parenIdx <= 0) return;
+        const parsedName = detail.slice(0, parenIdx).trim();
+        if (!parsedName) return;
+
+        const kelId = resolveKelompokIdFromAny({ kelompok_id: log.user_id });
+        const synthId = `log_guru_${kelId}_${parsedName.toLowerCase().replace(/\s+/g, "_")}`;
+        if (deletedSet.has(synthId)) return;
+
+        const key = `${kelId}::${parsedName.toLowerCase()}`;
+        if (existingByGroupAndName.has(key)) return;
+        existingByGroupAndName.add(key);
+
+        let kat = "Guru Pengajar";
+        if (detail.includes("Guru Pengajar & MT")) kat = "Guru Pengajar & MT";
+        else if (detail.includes("Mubaligh Tugasan (MT)")) kat = "Mubaligh Tugasan (MT)";
+
+        const asalMatch = detail.match(/•\s*Asal:\s*([^)]+)\)/i);
+        baseList.push(
+          normalizeGuruRecord({
+            id: synthId,
+            kelompok_id: kelId,
+            nama_guru: parsedName,
+            kategori: kat,
+            daerah_asal: asalMatch && asalMatch[1] ? asalMatch[1].trim() : "",
+            foto_url: "",
+            kelas_ampu: "",
+            no_wa: "",
+            _fromProfileFallback: true,
+            created_at: log.created_at || new Date().toISOString()
+          })
+        );
+      });
+    }
+
+    return baseList;
+  }
+
+  function mergeGuruRecordsSafe(primaryList, secondaryList) {
+    const deletedSet = getDeletedGuruIdsSet();
+    const map = new Map();
+
+    [
+      ...(Array.isArray(secondaryList) ? secondaryList : []),
+      ...(Array.isArray(primaryList) ? primaryList : []),
+      ...loadGuruSafeCache()
+    ].forEach((rawItem) => {
+      if (!rawItem) return;
+      const item = normalizeGuruRecord(rawItem);
+      if (!item || !item.nama_guru) return;
+      if (item.id && deletedSet.has(String(item.id))) return;
+
+      const idKey = item.id ? String(item.id) : `${item.kelompok_id}::${item.nama_guru.toLowerCase()}`;
+      const prev = map.get(idKey) || {};
+      map.set(idKey, {
+        ...prev,
+        ...item,
+        kelompok_id: item.kelompok_id || prev.kelompok_id || "",
+        foto_url: item.foto_url || prev.foto_url || "",
+        resolved_foto_url: item.resolved_foto_url || prev.resolved_foto_url || "",
+        daerah_asal: item.daerah_asal || prev.daerah_asal || "",
+        kelas_ampu: item.kelas_ampu || prev.kelas_ampu || "",
+        no_wa: item.no_wa || prev.no_wa || "",
+        _fromProfileFallback: Boolean(item._fromProfileFallback && (prev._fromProfileFallback !== false))
+      });
+    });
+
+    // Hapus entri fallback jika sudah ada entri asli dari tabel guru_pengajar dengan kelompok_id & nama_guru sama
+    const realKeys = new Set();
+    map.forEach((val) => {
+      if (!val._fromProfileFallback && val.nama_guru) {
+        realKeys.add(`${val.kelompok_id}::${val.nama_guru.toLowerCase()}`);
+      }
+    });
+
+    const deduped = [];
+    map.forEach((val) => {
+      if (val._fromProfileFallback && realKeys.has(`${val.kelompok_id}::${val.nama_guru.toLowerCase()}`)) {
+        return;
+      }
+      deduped.push(val);
+    });
+
+    const completeList = synthesizeMissingGuruRecords(deduped);
+    saveGuruSafeCache(completeList);
+    return completeList;
+  }
+
+  function normalizeAllGuruRecords() {
+    if (typeof dbStore === "undefined" || !dbStore) return [];
+    if (!Array.isArray(dbStore.guru_pengajar)) {
+      dbStore.guru_pengajar = [];
+    }
+    dbStore.guru_pengajar = mergeGuruRecordsSafe(dbStore.guru_pengajar, []);
+    return dbStore.guru_pengajar;
+  }
+
+  function getGuruDaerahAsal(g) {
+    if (!g) return "";
+    const norm = normalizeGuruRecord(g);
+    return (norm && norm.daerah_asal) || "";
+  }
+
+  normalizeAllGuruRecords();
+
+  if (typeof appState !== "undefined" && appState) {
+    appState.adminGuruFilterDesa = appState.adminGuruFilterDesa || "ALL";
+    appState.adminGuruFilterKelompok = appState.adminGuruFilterKelompok || "ALL";
+    appState.adminGuruFilterKategori = appState.adminGuruFilterKategori || "ALL";
+    appState.adminGuruSearch = appState.adminGuruSearch || "";
+  }
+
+  function extractStorageRelativePath(rawUrl) {
+    if (!rawUrl) return "";
+    let clean = String(rawUrl).trim();
+    if (typeof APP_CONFIG !== "undefined" && APP_CONFIG.STORAGE_BUCKET) {
+      const marker = `/object/public/${APP_CONFIG.STORAGE_BUCKET}/`;
+      const idx = clean.indexOf(marker);
+      if (idx !== -1) {
+        clean = decodeURIComponent(clean.slice(idx + marker.length).split("?")[0]);
+      }
+      const signMarker = `/object/sign/${APP_CONFIG.STORAGE_BUCKET}/`;
+      const sIdx = clean.indexOf(signMarker);
+      if (sIdx !== -1) {
+        clean = decodeURIComponent(clean.slice(sIdx + signMarker.length).split("?")[0]);
+      }
+    }
+    return clean.replace(/^\/+/, "");
+  }
+
+  window.getGuruDisplayPhotoUrl = function getGuruDisplayPhotoUrl(g) {
+    if (!g) return "";
+    if (g.id && guruSignedUrlCache.has(g.id)) {
+      return guruSignedUrlCache.get(g.id);
+    }
+    const raw = g.resolved_foto_url || g.foto_url || "";
+    if (!raw) return "";
+    if (/^(data:|blob:)/i.test(raw)) return raw;
+    if (/^https?:\/\//i.test(raw)) return raw;
+    if (typeof supabaseClient !== "undefined" && supabaseClient && typeof APP_CONFIG !== "undefined") {
+      const cleanPath = extractStorageRelativePath(raw);
+      const pub = supabaseClient.storage.from(APP_CONFIG.STORAGE_BUCKET).getPublicUrl(cleanPath);
+      if (pub && pub.data && pub.data.publicUrl) return pub.data.publicUrl;
+    }
+    return raw;
+  };
+
+  window.handleGuruImgError = async function handleGuruImgError(imgEl, guruId) {
+    if (!imgEl) return;
+    const g = (dbStore.guru_pengajar || []).find((x) => x.id === guruId);
+    if (
+      g &&
+      !imgEl.dataset.signedTried &&
+      typeof isLiveSupabase !== "undefined" &&
+      isLiveSupabase &&
+      typeof supabaseClient !== "undefined" &&
+      supabaseClient &&
+      typeof APP_CONFIG !== "undefined"
+    ) {
+      imgEl.dataset.signedTried = "1";
+      const raw = g.resolved_foto_url || g.foto_url || "";
+      const cleanPath = extractStorageRelativePath(raw);
+      if (cleanPath && !cleanPath.startsWith("data:") && !/^https?:\/\//i.test(cleanPath)) {
+        try {
+          const { data } = await supabaseClient.storage
+            .from(APP_CONFIG.STORAGE_BUCKET)
+            .createSignedUrl(cleanPath, 3600);
+          if (data && data.signedUrl) {
+            guruSignedUrlCache.set(g.id, data.signedUrl);
+            g.resolved_foto_url = data.signedUrl;
+            imgEl.src = data.signedUrl;
+            return;
+          }
+        } catch (err) {}
+      }
+    }
+    const initials = typeof getUserInitials === "function" ? getUserInitials((g && g.nama_guru) || "GP") : "GP";
+    const parent = imgEl.parentElement;
+    if (parent) parent.textContent = initials;
+  };
+
+  async function fetchAllPaginatedTableRows(tableName, maxPages = 10) {
+    const allRows = [];
+    const pageSize = 1000;
+    for (let page = 0; page < maxPages; page++) {
+      const from = page * pageSize;
+      const to = from + pageSize - 1;
+      const { data, error } = await supabaseClient.from(tableName).select("*").range(from, to);
+      if (error || !Array.isArray(data)) break;
+      allRows.push(...data);
+      if (data.length < pageSize) break;
+    }
+    return allRows;
+  }
+
+  window.syncAllGuruPengajarFromServer = async function syncAllGuruPengajarFromServer(forceRender = false) {
+    if (
+      typeof isLiveSupabase === "undefined" ||
+      !isLiveSupabase ||
+      typeof supabaseClient === "undefined" ||
+      !supabaseClient ||
+      (typeof appState !== "undefined" && appState.isOfflineMode)
+    ) {
+      normalizeAllGuruRecords();
+      if (forceRender && typeof renderApp === "function") renderApp();
+      return;
+    }
+
+    try {
+      const [allGuruRows, allProfileRows, resLogs] = await Promise.all([
+        fetchAllPaginatedTableRows("guru_pengajar", 10),
+        fetchAllPaginatedTableRows("profiles", 5),
+        supabaseClient
+          .from("log_aktivitas")
+          .select("*")
+          .eq("aksi", "Simpan Profil Guru/MT")
+          .order("created_at", { ascending: false })
+          .limit(500)
+      ]);
+
+      if (Array.isArray(allProfileRows) && allProfileRows.length > 0 && typeof dbStore !== "undefined") {
+        const profMap = new Map((dbStore.profiles || []).map((p) => [String(p.id), p]));
+        allProfileRows.forEach((p) => {
+          if (p && p.id) profMap.set(String(p.id), { ...(profMap.get(String(p.id)) || {}), ...p });
+        });
+        dbStore.profiles = Array.from(profMap.values());
+      }
+
+      if (resLogs && Array.isArray(resLogs.data) && typeof dbStore !== "undefined") {
+        const existingLogIds = new Set((dbStore.log_aktivitas || []).map((l) => String(l.id)));
+        resLogs.data.forEach((l) => {
+          if (l && l.id && !existingLogIds.has(String(l.id))) {
+            dbStore.log_aktivitas.push(l);
+          }
+        });
+      }
+
+      if (typeof dbStore !== "undefined") {
+        const prevStr = JSON.stringify(dbStore.guru_pengajar || []);
+        dbStore.guru_pengajar = mergeGuruRecordsSafe(allGuruRows, dbStore.guru_pengajar || []);
+        const nextStr = JSON.stringify(dbStore.guru_pengajar || []);
+        if (typeof saveLocalDb === "function") saveLocalDb();
+        if ((forceRender || prevStr !== nextStr) && typeof renderApp === "function") {
+          renderApp();
+        }
+      }
+    } catch (e) {
+      normalizeAllGuruRecords();
+      if (forceRender && typeof renderApp === "function") renderApp();
+    }
+  };
+
+  async function syncGroupGuruNamesToProfile(kelompokId) {
+    if (!kelompokId || typeof dbStore === "undefined") return;
+    const allNames = (dbStore.guru_pengajar || [])
+      .filter((g) => String(g.kelompok_id) === String(kelompokId))
+      .map((g) => g.nama_guru)
+      .filter(Boolean)
+      .join(", ");
+    const prof = (dbStore.profiles || []).find((p) => String(p.id) === String(kelompokId));
+    if (prof) {
+      prof.nama_guru = allNames;
+      if (appState.currentUser && String(appState.currentUser.id) === String(kelompokId)) {
+        appState.currentUser.nama_guru = allNames;
+      }
+      if (isLiveSupabase && supabaseClient) {
+        await resilientSupabaseMutation("profiles", "update", { nama_guru: allNames }, { id: kelompokId });
+      }
+    }
+  }
+
+  window.openGuruPengajarModal = function patchedOpenGuruPengajarModal(editId) {
+    if (!appState.currentUser || appState.currentUser.role !== "user") {
+      showToast("Data Guru Pengajar / MT dikelola langsung oleh masing-masing akun kelompok.", "info");
+      return;
+    }
+
+    const existing = editId ? (dbStore.guru_pengajar || []).find((g) => g.id === editId) : null;
+    const existingDaerahAsal = existing ? getGuruDaerahAsal(existing) : "";
+    const existingFotoUrl = existing ? getGuruDisplayPhotoUrl(existing) : "";
+    appState.pendingGuruPhotoBlob = null;
+    appState.pendingGuruPhotoDataUrl = null;
+    appState.pendingGuruPhotoRemove = false;
+
+    const kategoriVal = (existing && existing.kategori) || "Guru Pengajar";
+    const kelName = appState.currentUser.nama_kelompok || "Kelompok";
+
+    openModal(
+      existing ? "Edit Profil Guru Pengajar / MT" : "Tambah Guru Pengajar / MT",
+      `
+        <form id="guruPengajarForm" onsubmit="saveGuruPengajarForm(event, '${editId || ""}')" class="space-y-4">
+          <div class="px-3.5 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 font-semibold">
+            📍 Kelompok: <strong>${escapeHTML(kelName)}</strong>
+          </div>
+
+          <div class="flex flex-col sm:flex-row items-center gap-4 p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+            <div id="guruPhotoPreviewBox" class="w-20 h-20 rounded-2xl bg-emerald-100 text-emerald-900 border-2 border-emerald-300 flex items-center justify-center font-extrabold text-xl overflow-hidden shrink-0">
+              ${existingFotoUrl
+                ? `<img src="${escapeHTML(existingFotoUrl)}" alt="Foto Guru" class="w-full h-full object-cover" />`
+                : `<span>${existing ? getUserInitials(existing.nama_guru) : "👨🏫"}</span>`}
+            </div>
+            <div class="flex-1 text-center sm:text-left space-y-2">
+              <div class="text-xs font-extrabold text-slate-800">Foto Guru Pengajar / MT</div>
+              <p class="text-[11px] text-slate-500">Format JPG/PNG/WebP. Otomatis dikompres agar ringan & cepat tampil di Dashboard Daerah.</p>
+              <div class="flex flex-wrap items-center justify-center sm:justify-start gap-2">
+                <label class="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold cursor-pointer">
+                  📷 ${existingFotoUrl ? "Ganti Foto" : "Upload Foto"}
+                  <input type="file" accept="image/*" class="hidden" onchange="handleGuruPhotoSelected(event)" />
+                </label>
+                ${existingFotoUrl ? `<button type="button" onclick="removePendingGuruPhoto()" class="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold">Hapus Foto</button>` : ""}
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label class="block text-xs font-bold text-slate-700 mb-1">Profil Nama Lengkap Guru / MT *</label>
+            <input id="gpNama" type="text" required value="${existing ? escapeHTML(existing.nama_guru) : ""}"
+              placeholder="Contoh: Ust. Ahmad Fauzi, S.Pd."
+              class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">Peran / Kategori *</label>
+              <select id="gpKategori" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white">
+                <option value="Guru Pengajar" ${kategoriVal === "Guru Pengajar" ? "selected" : ""}>Guru Pengajar</option>
+                <option value="Mubaligh Tugasan (MT)" ${kategoriVal === "Mubaligh Tugasan (MT)" ? "selected" : ""}>Mubaligh Tugasan (MT)</option>
+                <option value="Guru Pengajar & MT" ${kategoriVal === "Guru Pengajar & MT" ? "selected" : ""}>Guru Pengajar & MT</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">Daerah Asal *</label>
+              <input id="gpDaerahAsal" type="text" required value="${escapeHTML(existingDaerahAsal)}"
+                placeholder="Contoh: Kediri / Kertosono / Solo"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">Kelas yang Diampu</label>
+              <input id="gpKelasAmpu" type="text" value="${existing ? escapeHTML(existing.kelas_ampu || "") : ""}"
+                placeholder="Contoh: Caberawit & Pra-Remaja"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">No. WhatsApp (Opsional)</label>
+              <input id="gpNoWa" type="tel" value="${existing ? escapeHTML(existing.no_wa || "") : ""}"
+                placeholder="08xxxxxxxxxx"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+            </div>
+          </div>
+        </form>
+      `,
+      `
+        <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl border border-slate-300 text-slate-700 text-xs font-bold">Batal</button>
+        <button type="submit" form="guruPengajarForm" class="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold">💾 Simpan Profil Guru / MT</button>
+      `,
+      "max-w-lg"
+    );
+  };
+
+  window.handleGuruPhotoSelected = async function handleGuruPhotoSelected(e) {
+    const file = e.target && e.target.files ? e.target.files[0] : null;
+    if (!file) return;
+    try {
+      const { blob, dataUrl } = await compressImageFile(file);
+      appState.pendingGuruPhotoBlob = blob;
+      appState.pendingGuruPhotoDataUrl = dataUrl;
+      appState.pendingGuruPhotoRemove = false;
+      const box = document.getElementById("guruPhotoPreviewBox");
+      if (box) {
+        box.innerHTML = `<img src="${dataUrl}" alt="Preview" class="w-full h-full object-cover" />`;
+      }
+    } catch (err) {
+      showToast("Gagal memproses foto: " + err.message, "error");
+    }
+  };
+
+  window.removePendingGuruPhoto = function removePendingGuruPhoto() {
+    appState.pendingGuruPhotoBlob = null;
+    appState.pendingGuruPhotoDataUrl = null;
+    appState.pendingGuruPhotoRemove = true;
+    const box = document.getElementById("guruPhotoPreviewBox");
+    if (box) {
+      box.innerHTML = `<span>👨🏫</span>`;
+    }
+  };
+
+  async function compressDataUrlCompact(dataUrl) {
+    return new Promise((resolve) => {
+      try {
+        const img = new Image();
+        img.onload = () => {
+          const maxDim = 320;
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, w, h);
+          resolve(canvas.toDataURL("image/jpeg", 0.65));
+        };
+        img.onerror = () => resolve(dataUrl);
+        img.src = dataUrl;
+      } catch (e) {
+        resolve(dataUrl);
+      }
+    });
+  }
+
+  window.saveGuruPengajarForm = async function patchedSaveGuruPengajarForm(e, editId) {
+    e.preventDefault();
+    const targetKelompokId = appState.currentUser.id;
+    const namaGuru = document.getElementById("gpNama").value.trim();
+    const kategori = document.getElementById("gpKategori").value;
+    const daerahAsalEl = document.getElementById("gpDaerahAsal");
+    const daerahAsal = daerahAsalEl ? daerahAsalEl.value.trim() : "";
+    const rawKelasAmpu = document.getElementById("gpKelasAmpu").value.trim();
+    const kelasAmpu = rawKelasAmpu.replace(ASAL_TAG_REGEX, " ").trim();
+    const noWa = document.getElementById("gpNoWa").value.trim();
+
+    if (!namaGuru) {
+      showToast("Profil Nama Lengkap Guru Pengajar / MT wajib diisi.", "warning");
+      return;
+    }
+    if (!daerahAsal) {
+      showToast("Daerah Asal wajib diisi.", "warning");
+      return;
+    }
+
+    const existingItem = editId ? (dbStore.guru_pengajar || []).find((g) => g.id === editId) : null;
+    const isSyntheticExisting = Boolean(existingItem && existingItem._fromProfileFallback);
+    let finalFotoUrl = (existingItem && existingItem.foto_url) || "";
+    let resolvedPreviewUrl = (existingItem && existingItem.resolved_foto_url) || finalFotoUrl;
+
+    if (appState.pendingGuruPhotoRemove) {
+      finalFotoUrl = "";
+      resolvedPreviewUrl = "";
+    } else if (appState.pendingGuruPhotoDataUrl) {
+      const compactDataUrl = await compressDataUrlCompact(appState.pendingGuruPhotoDataUrl);
+      finalFotoUrl = compactDataUrl;
+      resolvedPreviewUrl = appState.pendingGuruPhotoDataUrl;
+
+      if (isLiveSupabase && supabaseClient && appState.pendingGuruPhotoBlob) {
+        const primaryPath = `${targetKelompokId}/guru_${Date.now()}.jpg`;
+        let up = await supabaseClient.storage
+          .from(APP_CONFIG.STORAGE_BUCKET)
+          .upload(primaryPath, appState.pendingGuruPhotoBlob, { contentType: "image/jpeg", upsert: true });
+
+        let usedPath = primaryPath;
+        if (up.error) {
+          const fallbackPath = `public/guru_${targetKelompokId}_${Date.now()}.jpg`;
+          up = await supabaseClient.storage
+            .from(APP_CONFIG.STORAGE_BUCKET)
+            .upload(fallbackPath, appState.pendingGuruPhotoBlob, { contentType: "image/jpeg", upsert: true });
+          usedPath = fallbackPath;
+        }
+
+        if (!up.error) {
+          const pub = supabaseClient.storage.from(APP_CONFIG.STORAGE_BUCKET).getPublicUrl(usedPath);
+          if (pub && pub.data && pub.data.publicUrl) {
+            finalFotoUrl = pub.data.publicUrl;
+          }
+        }
+      }
+    }
+
+    const recordId = editId && !isSyntheticExisting ? editId : generateUUID();
+    const kelasWithAsalTag = daerahAsal
+      ? (kelasAmpu ? `${kelasAmpu} [Asal: ${daerahAsal}]` : `[Asal: ${daerahAsal}]`)
+      : kelasAmpu;
+
+    const payload = {
+      id: recordId,
+      kelompok_id: targetKelompokId,
+      nama_guru: namaGuru,
+      kategori,
+      daerah_asal: daerahAsal,
+      foto_url: finalFotoUrl,
+      kelas_ampu: kelasAmpu,
+      no_wa: noWa,
+      created_at: (existingItem && existingItem.created_at) || new Date().toISOString()
+    };
+
+    saveGuruExtraField(recordId, daerahAsal);
+
+    let savedToServer = false;
+    if (isLiveSupabase && supabaseClient) {
+      const saveToSupabase = async (objToSave, allowUpdate) => {
+        if (allowUpdate && editId && !isSyntheticExisting) {
+          const { id, ...updateFields } = objToSave;
+          let upd = await resilientSupabaseMutation("guru_pengajar", "update", updateFields, { id: recordId });
+          if (!upd || upd.error) {
+            upd = await resilientSupabaseMutation("guru_pengajar", "insert", objToSave);
+          }
+          return upd;
+        }
+        return await resilientSupabaseMutation("guru_pengajar", "insert", objToSave);
+      };
+
+      // Coba bertahap dari skema lengkap hingga skema dasar agar tidak pernah gagal tersimpan di server
+      const candidates = [
+        payload,
+        {
+          id: recordId,
+          kelompok_id: targetKelompokId,
+          nama_guru: namaGuru,
+          kategori,
+          foto_url: finalFotoUrl,
+          kelas_ampu: kelasWithAsalTag,
+          no_wa: noWa
+        },
+        {
+          kelompok_id: targetKelompokId,
+          nama_guru: namaGuru,
+          kategori,
+          foto_url: finalFotoUrl,
+          kelas_ampu: kelasWithAsalTag,
+          no_wa: noWa
+        },
+        {
+          kelompok_id: targetKelompokId,
+          nama_guru: namaGuru,
+          foto_url: finalFotoUrl,
+          kelas_ampu: kelasWithAsalTag
+        }
+      ];
+
+      for (let i = 0; i < candidates.length; i++) {
+        const res = await saveToSupabase(candidates[i], i < 2);
+        if (!res || !res.error) {
+          savedToServer = true;
+          break;
+        }
+      }
+
+      if (typeof broadcastRealtimeEvent === "function") {
+        broadcastRealtimeEvent("guru_updated", { ...payload, resolved_foto_url: resolvedPreviewUrl });
+      }
+    }
+
+    const localEntry = normalizeGuruRecord({ ...payload, resolved_foto_url: resolvedPreviewUrl, _fromProfileFallback: false });
+    if (editId) {
+      const idx = dbStore.guru_pengajar.findIndex((g) => g.id === editId);
+      if (idx >= 0) dbStore.guru_pengajar[idx] = localEntry;
+      else dbStore.guru_pengajar.push(localEntry);
+    } else {
+      dbStore.guru_pengajar.push(localEntry);
+    }
+
+    saveGuruSafeCache(dbStore.guru_pengajar);
+    if (typeof saveLocalDb === "function") saveLocalDb();
+    await syncGroupGuruNamesToProfile(targetKelompokId);
+
+    closeModal();
+    showToast(
+      savedToServer
+        ? `Profil ${kategori} "${namaGuru}" berhasil disimpan & tersinkron ke Admin!`
+        : `Profil ${kategori} "${namaGuru}" tersimpan di perangkat & profil kelompok!`,
+      "success"
+    );
+    logActivity("Simpan Profil Guru/MT", `${namaGuru} (${kategori} • Asal: ${daerahAsal})`);
+    renderApp();
+  };
+
+  window.deleteGuruPengajarItem = function patchedDeleteGuruPengajarItem(guruId) {
+    const target = (dbStore.guru_pengajar || []).find((g) => g.id === guruId);
+    if (!target) return;
+
+    confirmDialog(
+      "Hapus Data Guru / MT?",
+      `Hapus "${target.nama_guru}" dari daftar Guru Pengajar / MT kelompok Anda?`,
+      async () => {
+        markGuruIdDeleted(guruId);
+        if (isLiveSupabase && supabaseClient && !target._fromProfileFallback && isValidUuidStr(guruId)) {
+          await resilientSupabaseMutation("guru_pengajar", "delete", null, { id: guruId });
+        }
+        removeGuruExtraField(guruId);
+        dbStore.guru_pengajar = (dbStore.guru_pengajar || []).filter((g) => g.id !== guruId);
+        saveGuruSafeCache(dbStore.guru_pengajar);
+        if (typeof saveLocalDb === "function") saveLocalDb();
+        await syncGroupGuruNamesToProfile(target.kelompok_id);
+        showToast("Data Guru Pengajar / MT dihapus.", "info");
+        logActivity("Hapus Guru/MT", `${target.nama_guru}`);
+        renderApp();
+      },
+      "Hapus",
+      true
+    );
+  };
+
+  window.openGuruDetailViewerModal = function openGuruDetailViewerModal(guruId) {
+    normalizeAllGuruRecords();
+    const g = (dbStore.guru_pengajar || []).find((x) => x.id === guruId);
+    if (!g) return;
+    const fotoUrl = getGuruDisplayPhotoUrl(g);
+    const daerahAsal = getGuruDaerahAsal(g) || "-";
+    const kelName = typeof getKelompokName === "function" ? getKelompokName(g.kelompok_id) : "Kelompok";
+    const desaName = typeof getKelompokDesa === "function" ? getKelompokDesa(g.kelompok_id) : "-";
+    const isMT = String(g.kategori || "").includes("MT");
+
+    openModal(
+      "Detail Profil Guru Pengajar / MT",
+      `
+        <div class="space-y-4">
+          <div class="flex flex-col sm:flex-row items-center gap-4 p-4 rounded-2xl bg-slate-50 border border-slate-200">
+            <div class="w-24 h-24 rounded-2xl bg-emerald-100 text-emerald-900 border-2 border-emerald-300 flex items-center justify-center font-extrabold text-2xl overflow-hidden shrink-0">
+              ${fotoUrl
+                ? `<img src="${escapeHTML(fotoUrl)}" alt="${escapeHTML(g.nama_guru)}" onerror="handleGuruImgError(this, '${g.id}')" class="w-full h-full object-cover" />`
+                : `${getUserInitials(g.nama_guru)}`}
+            </div>
+            <div class="text-center sm:text-left space-y-1.5">
+              <span class="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-extrabold ${isMT ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-900"}">
+                ${escapeHTML(g.kategori || "Guru Pengajar")}
+              </span>
+              <h4 class="text-base sm:text-lg font-extrabold text-slate-900">${escapeHTML(g.nama_guru)}</h4>
+              <div class="text-xs font-bold text-slate-600">📍 ${escapeHTML(kelName)} • Desa ${escapeHTML(desaName)}</div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div class="p-3 rounded-xl bg-white border border-slate-200">
+              <div class="text-slate-400 font-bold uppercase text-[10px]">Daerah Asal</div>
+              <div class="font-extrabold text-slate-900 text-sm mt-0.5">🌍 ${escapeHTML(daerahAsal)}</div>
+            </div>
+            <div class="p-3 rounded-xl bg-white border border-slate-200">
+              <div class="text-slate-400 font-bold uppercase text-[10px]">Kelas yang Diampu</div>
+              <div class="font-extrabold text-slate-900 text-sm mt-0.5">📚 ${escapeHTML(g.kelas_ampu || "-")}</div>
+            </div>
+            <div class="p-3 rounded-xl bg-white border border-slate-200 sm:col-span-2">
+              <div class="text-slate-400 font-bold uppercase text-[10px]">Kontak WhatsApp</div>
+              <div class="font-extrabold text-slate-900 text-sm mt-0.5">📱 ${escapeHTML(g.no_wa || "-")}</div>
+            </div>
+          </div>
+        </div>
+      `,
+      `<button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-800 text-white text-xs font-bold">Tutup</button>`,
+      "max-w-lg"
+    );
+  };
+
+  // Tampilan Manajemen Guru Pengajar / MT di Dashboard User Kelompok
+  window.renderUserGuruSection = function renderUserGuruSection() {
+    normalizeAllGuruRecords();
+    const uid = appState.currentUser.id;
+    const myGuruList = (dbStore.guru_pengajar || []).filter((g) => String(g.kelompok_id) === String(uid));
+
+    return `
+      <div class="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 class="font-extrabold text-slate-900 text-sm sm:text-base">👨🏫 Profil Guru Pengajar & Mubaligh Tugasan (MT)</h3>
+            <p class="text-xs text-slate-500 mt-0.5">
+              Lengkapi foto, nama lengkap, dan <strong>daerah asal</strong> guru pengajar / MT kelompok Anda (otomatis tampil di Viewer Dashboard Daerah)
+            </p>
+          </div>
+          <button type="button" onclick="openGuruPengajarModal('')" class="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold shadow-sm">
+            + Tambah Guru / MT
+          </button>
+        </div>
+
+        ${myGuruList.length === 0 ? `
+          <div class="p-6 rounded-2xl bg-slate-50 border border-dashed border-slate-300 text-center space-y-2">
+            <div class="text-xs sm:text-sm text-slate-500">Belum ada profil Guru Pengajar / MT di kelompok Anda.</div>
+            <button type="button" onclick="openGuruPengajarModal('')" class="px-4 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold">
+              + Input Profil Guru / MT Pertama
+            </button>
+          </div>
+        ` : `
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+            ${myGuruList.map((g) => {
+              const isMT = String(g.kategori || "").includes("MT");
+              const fotoUrl = getGuruDisplayPhotoUrl(g);
+              const daerahAsal = getGuruDaerahAsal(g);
+              return `
+                <div class="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 flex flex-col justify-between gap-3">
+                  <div class="flex items-start gap-3">
+                    <div class="w-14 h-14 rounded-2xl bg-emerald-100 text-emerald-900 border border-emerald-200 flex items-center justify-center font-extrabold text-base overflow-hidden shrink-0">
+                      ${fotoUrl
+                        ? `<img src="${escapeHTML(fotoUrl)}" alt="${escapeHTML(g.nama_guru)}" onerror="handleGuruImgError(this, '${g.id}')" class="w-full h-full object-cover" />`
+                        : `${getUserInitials(g.nama_guru)}`}
+                    </div>
+                    <div class="min-w-0 flex-1">
+                      <span class="inline-block px-2 py-0.5 rounded-full text-[10px] font-extrabold ${isMT ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-900"}">
+                        ${escapeHTML(g.kategori || "Guru Pengajar")}
+                      </span>
+                      <div class="font-extrabold text-slate-900 text-sm truncate mt-1" title="${escapeHTML(g.nama_guru)}">${escapeHTML(g.nama_guru)}</div>
+                      <div class="text-[11px] font-semibold text-slate-700 mt-0.5">🌍 Asal: <strong>${escapeHTML(daerahAsal || "Belum diisi")}</strong></div>
+                      ${g.kelas_ampu ? `<div class="text-[11px] text-slate-500 mt-0.5 truncate">📚 ${escapeHTML(g.kelas_ampu)}</div>` : ""}
+                      ${g.no_wa ? `<div class="text-[11px] text-slate-500 truncate">📱 ${escapeHTML(g.no_wa)}</div>` : ""}
+                    </div>
+                  </div>
+                  <div class="flex items-center justify-end gap-1.5 pt-2 border-t border-slate-200/80">
+                    <button type="button" onclick="openGuruPengajarModal('${g.id}')" class="px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold">
+                      ✏️ Edit
+                    </button>
+                    <button type="button" onclick="deleteGuruPengajarItem('${g.id}')" class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold">
+                      🗑️ Hapus
+                    </button>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `}
+      </div>
+    `;
+  };
+
+  function getFilteredAdminGuruList() {
+    normalizeAllGuruRecords();
+    const filterDesa = appState.adminGuruFilterDesa || "ALL";
+    const filterKel = appState.adminGuruFilterKelompok || "ALL";
+    const filterKat = appState.adminGuruFilterKategori || "ALL";
+    const search = (appState.adminGuruSearch || "").trim().toLowerCase();
+
+    return (dbStore.guru_pengajar || []).filter((g) => {
+      if (!g || !g.nama_guru) return false;
+      const kelName = typeof getKelompokName === "function" ? getKelompokName(g.kelompok_id) : "";
+      const desa = typeof getKelompokDesa === "function" ? getKelompokDesa(g.kelompok_id) : "Belum Diatur";
+      const daerahAsal = getGuruDaerahAsal(g);
+
+      if (filterDesa !== "ALL" && String(desa).trim().toLowerCase() !== String(filterDesa).trim().toLowerCase()) {
+        return false;
+      }
+      if (filterKel !== "ALL" && String(g.kelompok_id) !== String(filterKel)) {
+        return false;
+      }
+
+      const katUpper = String(g.kategori || "Guru Pengajar").toUpperCase();
+      if (filterKat === "MT" && !katUpper.includes("MT") && !katUpper.includes("MUBALIGH")) return false;
+      if (filterKat === "GURU" && !katUpper.includes("GURU")) return false;
+
+      if (search) {
+        const hay = `${g.nama_guru} ${daerahAsal} ${g.kelas_ampu || ""} ${g.kategori || ""} ${g.no_wa || ""} ${kelName} ${desa}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+  }
+
+  window.exportAdminGuruExcel = function exportAdminGuruExcel() {
+    const list = getFilteredAdminGuruList();
+    if (list.length === 0) {
+      showToast("Tidak ada data Guru Pengajar / MT untuk diekspor.", "warning");
+      return;
+    }
+    const headers = ["No", "Nama Lengkap Guru/MT", "Kategori", "Daerah Asal", "Kelompok", "Desa", "Kelas Ampu", "No. WA"];
+    const rows = list.map((g, idx) => [
+      idx + 1,
+      g.nama_guru,
+      g.kategori || "Guru Pengajar",
+      getGuruDaerahAsal(g) || "-",
+      getKelompokName(g.kelompok_id),
+      getKelompokDesa(g.kelompok_id),
+      g.kelas_ampu || "-",
+      g.no_wa || "-"
+    ]);
+    const csvContent = "\uFEFF" + [headers, ...rows]
+      .map((row) => row.map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`).join(","))
+      .join("\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `Data_Guru_MT_Daerah_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("File Excel/CSV Data Guru & MT berhasil diunduh!", "success");
+  };
+
+  window.printAdminGuruPDF = function printAdminGuruPDF() {
+    const list = getFilteredAdminGuruList();
+    if (list.length === 0) {
+      showToast("Tidak ada data Guru Pengajar / MT untuk dicetak.", "warning");
+      return;
+    }
+    const win = window.open("", "_blank");
+    if (!win) {
+      showToast("Pop-up diblokir browser. Izinkan pop-up untuk mencetak PDF.", "warning");
+      return;
+    }
+    const rowsHtml = list.map((g, i) => `
+      <tr>
+        <td style="border:1px solid #cbd5e1;padding:6px 8px;text-align:center;">${i + 1}</td>
+        <td style="border:1px solid #cbd5e1;padding:6px 8px;font-weight:600;">${escapeHTML(g.nama_guru)}</td>
+        <td style="border:1px solid #cbd5e1;padding:6px 8px;">${escapeHTML(g.kategori || "Guru Pengajar")}</td>
+        <td style="border:1px solid #cbd5e1;padding:6px 8px;">${escapeHTML(getGuruDaerahAsal(g) || "-")}</td>
+        <td style="border:1px solid #cbd5e1;padding:6px 8px;">${escapeHTML(getKelompokName(g.kelompok_id))}</td>
+        <td style="border:1px solid #cbd5e1;padding:6px 8px;">${escapeHTML(getKelompokDesa(g.kelompok_id))}</td>
+        <td style="border:1px solid #cbd5e1;padding:6px 8px;">${escapeHTML(g.kelas_ampu || "-")}</td>
+        <td style="border:1px solid #cbd5e1;padding:6px 8px;">${escapeHTML(g.no_wa || "-")}</td>
+      </tr>
+    `).join("");
+
+    win.document.write(`
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>Data Guru Pengajar & MT Daerah</title>
+        <style>
+          body { font-family: Arial, sans-serif; padding: 20px; color: #0f172a; }
+          h2 { margin: 0 0 4px 0; font-size: 18px; }
+          p { margin: 0 0 14px 0; font-size: 12px; color: #475569; }
+          table { width: 100%; border-collapse: collapse; font-size: 11px; }
+          th { background: #064e3b; color: #fff; border: 1px solid #064e3b; padding: 7px 8px; text-align: left; }
+        </style>
+      </head>
+      <body>
+        <h2>DATA GURU PENGAJAR & MUBALIGH TUGASAN (MT) — TINGKAT DAERAH</h2>
+        <p>Dicetak pada: ${new Date().toLocaleString("id-ID")} | Total: ${list.length} Guru / MT</p>
+        <table>
+          <thead>
+            <tr>
+              <th style="text-align:center;">No</th>
+              <th>Nama Lengkap</th>
+              <th>Kategori</th>
+              <th>Daerah Asal</th>
+              <th>Kelompok</th>
+              <th>Desa</th>
+              <th>Kelas Ampu</th>
+              <th>No. WA</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+        <script>window.onload = function(){ window.print(); };<\/script>
+      </body>
+      </html>
+    `);
+    win.document.close();
+  };
+
+  // Tampilan Viewer Data Guru Pengajar / MT pada Dashboard Admin (100% Sinkron dengan Kelompok)
+  window.renderAdminDashboardGuruSection = function renderAdminDashboardGuruSection() {
+    normalizeAllGuruRecords();
+    if (!window.__adminGuruInitialSyncTriggered && typeof syncAllGuruPengajarFromServer === "function") {
+      window.__adminGuruInitialSyncTriggered = true;
+      setTimeout(() => syncAllGuruPengajarFromServer(true), 120);
+    }
+
+    const allProfiles = (dbStore.profiles || []).filter((p) => p && String(p.role || "user").toLowerCase() !== "admin");
+    const guruList = getFilteredAdminGuruList();
+    const totalAllGuru = (dbStore.guru_pengajar || []).length;
+    const totalMT = (dbStore.guru_pengajar || []).filter((g) => String(g.kategori || "").toUpperCase().includes("MT")).length;
+    const totalGuruBiasa = Math.max(0, totalAllGuru - totalMT);
+    const groupsWithGuru = new Set((dbStore.guru_pengajar || []).map((g) => String(g.kelompok_id)).filter(Boolean));
+    const missingGroups = allProfiles.filter((p) => !groupsWithGuru.has(String(p.id)));
+
+    return `
+      <div class="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="text-base sm:text-lg font-extrabold text-slate-900">👨🏫 Viewer Data & Foto Guru Pengajar / Mubaligh Tugasan (MT)</h3>
+              <span class="px-2.5 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-900 text-[11px] font-extrabold">
+                👁️ Mode Viewer Daerah
+              </span>
+            </div>
+            <p class="text-xs text-slate-500 mt-0.5">
+              Menampilkan <strong>${guruList.length}</strong> dari <strong>${totalAllGuru}</strong> total Guru/MT (${totalGuruBiasa} Guru Pengajar • ${totalMT} MT) dari <strong>${groupsWithGuru.size}/${allProfiles.length}</strong> kelompok
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" onclick="syncAllGuruPengajarFromServer(true); showToast('Menyinkronkan seluruh data Guru/MT dari semua kelompok...', 'info');"
+              class="px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 text-emerald-900 text-xs font-extrabold">
+              🔄 Sinkronkan Data Guru (${totalAllGuru})
+            </button>
+            <button type="button" onclick="exportAdminGuruExcel()" class="px-3.5 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold">
+              📤 Ekspor Excel Guru/MT
+            </button>
+            <button type="button" onclick="printAdminGuruPDF()" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold">
+              🖨 Cetak PDF Guru/MT
+            </button>
+          </div>
+        </div>
+
+        ${missingGroups.length > 0 ? `
+          <details class="rounded-xl bg-amber-50/70 border border-amber-200 px-3.5 py-2 text-xs text-amber-950">
+            <summary class="cursor-pointer font-bold">
+              ℹ️ ${missingGroups.length} kelompok belum memiliki data Guru/MT (klik untuk melihat daftar)
+            </summary>
+            <div class="mt-2 flex flex-wrap gap-1.5">
+              ${missingGroups.map((mg) => `<span class="px-2 py-0.5 rounded-md bg-white border border-amber-200 text-[11px] font-semibold">${escapeHTML(mg.nama_kelompok || mg.username || "Kelompok")}</span>`).join("")}
+            </div>
+          </details>
+        ` : ""}
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <select onchange="appState.adminGuruFilterDesa=this.value; renderApp();" class="px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold bg-white">
+            <option value="ALL">Semua Desa</option>
+            ${DESA_OPTIONS.map((d) => `<option value="${escapeHTML(d)}" ${appState.adminGuruFilterDesa === d ? "selected" : ""}>${escapeHTML(d)}</option>`).join("")}
+          </select>
+          <select onchange="appState.adminGuruFilterKelompok=this.value; renderApp();" class="px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold bg-white">
+            <option value="ALL">Semua Kelompok (${allProfiles.length})</option>
+            ${allProfiles.map((g) => {
+              const cnt = (dbStore.guru_pengajar || []).filter((x) => String(x.kelompok_id) === String(g.id)).length;
+              return `<option value="${g.id}" ${String(appState.adminGuruFilterKelompok) === String(g.id) ? "selected" : ""}>${escapeHTML(g.nama_kelompok)} (${cnt})</option>`;
+            }).join("")}
+          </select>
+          <select onchange="appState.adminGuruFilterKategori=this.value; renderApp();" class="px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold bg-white">
+            <option value="ALL">Semua Kategori (${totalAllGuru})</option>
+            <option value="GURU" ${appState.adminGuruFilterKategori === "GURU" ? "selected" : ""}>Guru Pengajar</option>
+            <option value="MT" ${appState.adminGuruFilterKategori === "MT" ? "selected" : ""}>Mubaligh Tugasan (MT)</option>
+          </select>
+          <input type="text" value="${escapeHTML(appState.adminGuruSearch)}" oninput="appState.adminGuruSearch=this.value; renderApp();"
+            placeholder="Cari nama guru / daerah asal / kelompok..."
+            class="px-3 py-2 rounded-xl border border-slate-300 text-xs" />
+        </div>
+
+        ${guruList.length === 0 ? `
+          <div class="p-8 rounded-2xl bg-slate-50 border border-dashed border-slate-300 text-center text-slate-400 text-xs sm:text-sm">
+            Belum ada data Guru Pengajar / MT yang sesuai filter. Klik <strong>Sinkronkan Data Guru</strong> atau ubah filter di atas.
+          </div>
+        ` : `
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+            ${guruList.map((g) => {
+              const isMT = String(g.kategori || "").toUpperCase().includes("MT");
+              const fotoUrl = getGuruDisplayPhotoUrl(g);
+              const daerahAsal = getGuruDaerahAsal(g);
+              const kelName = typeof getKelompokName === "function" ? getKelompokName(g.kelompok_id) : "Kelompok";
+              const desaName = typeof getKelompokDesa === "function" ? getKelompokDesa(g.kelompok_id) : "";
+              return `
+                <div onclick="openGuruDetailViewerModal('${g.id}')" class="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 hover:bg-white hover:shadow-md transition cursor-pointer flex flex-col justify-between gap-2.5">
+                  <div class="flex items-start gap-3">
+                    <div class="w-14 h-14 rounded-2xl bg-emerald-100 text-emerald-900 border border-emerald-200 flex items-center justify-center font-extrabold text-base overflow-hidden shrink-0">
+                      ${fotoUrl
+                        ? `<img src="${escapeHTML(fotoUrl)}" alt="${escapeHTML(g.nama_guru)}" onerror="handleGuruImgError(this, '${g.id}')" class="w-full h-full object-cover" />`
+                        : `${getUserInitials(g.nama_guru)}`}
+                    </div>
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold ${isMT ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-900"}">
+                          ${escapeHTML(g.kategori || "Guru Pengajar")}
+                        </span>
+                        <span class="text-[10px] font-bold text-slate-500 truncate">📍 ${escapeHTML(kelName)}${desaName && desaName !== "Belum Diatur" ? ` (${escapeHTML(desaName)})` : ""}</span>
+                      </div>
+                      <div class="font-extrabold text-slate-900 text-sm truncate mt-1" title="${escapeHTML(g.nama_guru)}">${escapeHTML(g.nama_guru)}</div>
+                      <div class="text-[11px] font-semibold text-slate-700 mt-0.5">🌍 Asal: <strong>${escapeHTML(daerahAsal || "-")}</strong></div>
+                      ${g.kelas_ampu ? `<div class="text-[11px] text-slate-500 mt-0.5 truncate">📚 ${escapeHTML(g.kelas_ampu)}</div>` : ""}
+                      ${g.no_wa ? `<div class="text-[11px] text-slate-500 truncate">📱 ${escapeHTML(g.no_wa)}</div>` : ""}
+                    </div>
+                  </div>
+                  <div class="flex items-center justify-between pt-2 border-t border-slate-200/80 text-[11px] text-slate-500">
+                    <span>Diinput oleh kelompok</span>
+                    <span class="font-bold text-emerald-700">Lihat Detail →</span>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `}
+      </div>
+    `;
+  };
+
+  // --------------------------------------------------------------------------
+  // 5. LOG AKTIVITAS USER REALTIME DI DASHBOARD DAERAH (ADMIN)
+  // --------------------------------------------------------------------------
+  const seenRealtimeLogIds = new Set((dbStore.log_aktivitas || []).map((l) => l.id));
+
+  window.renderAdminRealtimeActivitySection = function renderAdminRealtimeActivitySection() {
+    const logs = (dbStore.log_aktivitas || []).slice(0, 30);
+    return `
+      <div class="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2.5">
+            <span class="relative flex h-3 w-3">
+              <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+              <span class="relative inline-flex rounded-full h-3 w-3 bg-emerald-600"></span>
+            </span>
+            <div>
+              <h3 class="text-base sm:text-lg font-extrabold text-slate-900">📡 Log Aktivitas User Realtime</h3>
+              <p class="text-xs text-slate-500">Pantauan langsung aktivitas input presensi, laporan, dokumentasi, dan profil guru seluruh kelompok</p>
+            </div>
+          </div>
+          <span class="px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-extrabold">
+            LIVE STREAM AKTIF
+          </span>
+        </div>
+
+        <div id="adminRealtimeLogFeed" class="max-h-72 overflow-y-auto divide-y divide-slate-100 rounded-xl border border-slate-200 bg-slate-50/50">
+          ${logs.length === 0 ? `
+            <div class="p-6 text-center text-xs text-slate-400">Belum ada catatan aktivitas user.</div>
+          ` : logs.map((l) => `
+            <div class="px-3.5 py-2.5 flex items-start justify-between gap-3 hover:bg-white transition">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-extrabold text-xs text-slate-900">${escapeHTML(l.user_name || "User")}</span>
+                  <span class="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 text-[10px] font-bold">${escapeHTML(l.aksi || "Aktivitas")}</span>
+                </div>
+                <div class="text-xs text-slate-600 mt-0.5 break-words">${escapeHTML(l.detail || "-")}</div>
+              </div>
+              <span class="text-[11px] font-semibold text-slate-400 shrink-0">${formatRelativeTimeWIB(l.created_at)}</span>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    `;
+  };
+
+  function refreshAdminActivityLogDOM() {
+    if (!appState.currentUser || appState.currentUser.role !== "admin" || appState.activeTab !== "dashboard") return;
+    const feedEl = document.getElementById("adminRealtimeLogFeed");
+    if (!feedEl) return;
+    const logs = (dbStore.log_aktivitas || []).slice(0, 30);
+    feedEl.innerHTML = logs.length === 0
+      ? `<div class="p-6 text-center text-xs text-slate-400">Belum ada catatan aktivitas user.</div>`
+      : logs.map((l) => `
+          <div class="px-3.5 py-2.5 flex items-start justify-between gap-3 hover:bg-white transition">
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-extrabold text-xs text-slate-900">${escapeHTML(l.user_name || "User")}</span>
+                <span class="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 text-[10px] font-bold">${escapeHTML(l.aksi || "Aktivitas")}</span>
+              </div>
+              <div class="text-xs text-slate-600 mt-0.5 break-words">${escapeHTML(l.detail || "-")}</div>
+            </div>
+            <span class="text-[11px] font-semibold text-slate-400 shrink-0">${formatRelativeTimeWIB(l.created_at)}</span>
+          </div>
+        `).join("");
+  }
+
+  function ingestRealtimeActivityEntry(entry) {
+    if (!entry || !entry.id) return false;
+    if (seenRealtimeLogIds.has(entry.id)) return false;
+    seenRealtimeLogIds.add(entry.id);
+    dbStore.log_aktivitas.unshift(entry);
+    if (dbStore.log_aktivitas.length > 100) {
+      dbStore.log_aktivitas.length = 100;
+    }
+    return true;
+  }
+
+  // --------------------------------------------------------------------------
+  // 6. INTEGRASI KE BERANDA KELOMPOK & DASHBOARD DAERAH (ADMIN)
+  // --------------------------------------------------------------------------
+  if (typeof renderUserDashboard === "function") {
+    const origRenderUserDashboard = renderUserDashboard;
+    renderUserDashboard = function patchedRenderUserDashboard() {
+      let html = origRenderUserDashboard.apply(this, arguments);
+      if (typeof renderUserGuruSection === "function" && !html.includes("Profil Guru Pengajar & Mubaligh Tugasan (MT)")) {
+        html += `<div class="mt-5">${renderUserGuruSection()}</div>`;
+      }
+      if (typeof renderBeritaKegiatanSection === "function" && !html.includes("Berita Kegiatan Hari Ini")) {
+        html += `<div class="mt-5">${renderBeritaKegiatanSection()}</div>`;
+      }
+      return html;
+    };
+    window.renderUserDashboard = renderUserDashboard;
+  }
+
+  if (typeof renderAdminDashboard === "function") {
+    const origRenderAdminDashboard = renderAdminDashboard;
+    renderAdminDashboard = function patchedRenderAdminDashboard() {
+      normalizeAllGuruRecords();
+      let html = origRenderAdminDashboard.apply(this, arguments);
+      const blocks = [];
+      if (typeof renderAdminRealtimeActivitySection === "function" && !html.includes("Log Aktivitas User Realtime")) {
+        blocks.push(renderAdminRealtimeActivitySection());
+      }
+      if (typeof renderAdminDashboardGuruSection === "function" && !html.includes("Viewer Data & Foto Guru Pengajar")) {
+        blocks.push(renderAdminDashboardGuruSection());
+      }
+      if (blocks.length > 0) {
+        html += `<div class="mt-5 space-y-5">${blocks.join("")}</div>`;
+      }
+      return html;
+    };
+    window.renderAdminDashboard = renderAdminDashboard;
+  }
+
+  // --------------------------------------------------------------------------
+  // 7. REALTIME LISTENER & POLLING SINKRONISASI OTOMATIS
+  // --------------------------------------------------------------------------
+  if (typeof isLiveSupabase !== "undefined" && isLiveSupabase && typeof supabaseClient !== "undefined" && supabaseClient) {
+    try {
+      const extChannel = supabaseClient
+        .channel("digenara-ext-realtime-v2")
+        .on("postgres_changes", { event: "INSERT", schema: "public", table: "log_aktivitas" }, (payload) => {
+          if (payload && payload.new && ingestRealtimeActivityEntry(payload.new)) {
+            refreshAdminActivityLogDOM();
+          }
+        })
+        .on("postgres_changes", { event: "*", schema: "public", table: "guru_pengajar" }, () => {
+          if (typeof syncAllGuruPengajarFromServer === "function") {
+            syncAllGuruPengajarFromServer(appState.currentUser && appState.currentUser.role === "admin");
+          }
+        })
+        .on("postgres_changes", { event: "*", schema: "public", table: "profiles" }, () => {
+          if (typeof syncAllGuruPengajarFromServer === "function") {
+            syncAllGuruPengajarFromServer(appState.currentUser && appState.currentUser.role === "admin");
+          }
+        })
+        .on("postgres_changes", { event: "INSERT", schema: "public", table: "dokumentasi_kegiatan" }, async (payload) => {
+          if (payload && payload.new) {
+            dbStore.dokumentasi_kegiatan = mergeDokumentasiRecords(
+              dbStore.dokumentasi_kegiatan || [],
+              [payload.new]
+            );
+            if (typeof resolveDokumentasiImageUrls === "function") {
+              await resolveDokumentasiImageUrls();
+            }
+            if (appState.currentUser && appState.currentUser.role === "user" && (appState.activeTab === "dashboard" || appState.activeTab === "dokumentasi")) {
+              renderApp();
+            }
+          }
+        })
+        .subscribe();
+      window.__DIGENARA_EXT_CHANNEL__ = extChannel;
+    } catch (e) {}
+  }
+
+  async function syncRealtimeLogsAndDokumentasi() {
+    if (!isLiveSupabase || !supabaseClient || appState.isOfflineMode) return;
+    try {
+      const resDok = await supabaseClient
+        .from("dokumentasi_kegiatan")
+        .select("*")
+        .order("tanggal", { ascending: false })
+        .limit(500);
+
+      if (resDok && Array.isArray(resDok.data)) {
+        const beforeCount = (dbStore.dokumentasi_kegiatan || []).length;
+        const beforeIds = new Set((dbStore.dokumentasi_kegiatan || []).map((d) => d.id));
+        const hasNewItem = resDok.data.some((d) => d && d.id && !beforeIds.has(d.id));
+
+        dbStore.dokumentasi_kegiatan = mergeDokumentasiRecords(
+          dbStore.dokumentasi_kegiatan || [],
+          resDok.data
+        );
+
+        if (hasNewItem || dbStore.dokumentasi_kegiatan.length !== beforeCount) {
+          if (typeof resolveDokumentasiImageUrls === "function") {
+            await resolveDokumentasiImageUrls();
+          }
+          if (appState.currentUser && appState.currentUser.role === "user" && (appState.activeTab === "dashboard" || appState.activeTab === "dokumentasi")) {
+            renderApp();
+          }
+        }
+      }
+
+      if (appState.currentUser && appState.currentUser.role === "admin") {
+        const resLog = await supabaseClient
+          .from("log_aktivitas")
+          .select("*")
+          .order("created_at", { ascending: false })
+          .limit(50);
+
+        if (resLog && Array.isArray(resLog.data)) {
+          let hasNewLog = false;
+          [...resLog.data].reverse().forEach((row) => {
+            if (ingestRealtimeActivityEntry(row)) {
+              hasNewLog = true;
+            }
+          });
+          if (hasNewLog) {
+            refreshAdminActivityLogDOM();
+          }
+        }
+
+        if (typeof syncAllGuruPengajarFromServer === "function") {
+          await syncAllGuruPengajarFromServer(false);
+        }
+      }
+    } catch (e) {}
+  }
+
+  setInterval(syncRealtimeLogsAndDokumentasi, 15000);
+
+  // Jalankan pemulihan & penggabungan foto lama serta sinkronisasi guru secara otomatis setelah aplikasi siap
+  setTimeout(() => {
+    if (typeof recoverPreviousDokumentasiPhotos === "function") {
+      recoverPreviousDokumentasiPhotos(true);
+    }
+    if (typeof syncAllGuruPengajarFromServer === "function") {
+      syncAllGuruPengajarFromServer(true);
+    }
+  }, 1000);
+})();
+</script>
+<!-- DIGENARA-EXTENSION-PATCH-V2-END -->
 </body>
 </html>
