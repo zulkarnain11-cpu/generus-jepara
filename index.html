@@ -15137,6 +15137,8 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
 </script>
 <!-- DIGENARA-EXTENSION-PATCH-V2-END -->
 
+
+
 <!-- DIGENARA_PATCH_V2_BEGIN -->
 <script>
 (function initDigenaraExtensionV2() {
@@ -15152,6 +15154,7 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
   const DOK_DELETED_IDS_KEY = "DIGENARA_DOK_DELETED_IDS_V1";
   const GURU_EXTRA_CACHE_KEY = "DIGENARA_GURU_EXTRA_V2";
   const BERITA_INTERACTION_CACHE_KEY = "DIGENARA_BERITA_INTERACTIONS_V1";
+  const LAPORAN_MANUAL_CACHE_KEY = "DIGENARA_LAPORAN_MANUAL_V1";
   const ADMIN_VAULT_KEY = "DIGENARA_DB_SNAPSHOT_VAULT_V28";
   const GUARDED_TABLES = [
     "profiles",
@@ -15202,7 +15205,7 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
         });
     }
     if (tableName === "log_aktivitas") {
-      return rows.slice(0, 200);
+      return rows.slice(0, 300);
     }
     return rows.slice(0, 5000);
   }
@@ -15227,7 +15230,6 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
       try {
         localStorage.setItem(ADMIN_VAULT_KEY, serialized);
       } catch (storageErr) {
-        // Jika kuota localStorage penuh karena gambar base64, simpan tanpa foto base64 agar data tabel utama tetap aman
         const slimVault = { updated_at: nextVault.updated_at };
         GUARDED_TABLES.forEach((tbl) => {
           if (Array.isArray(nextVault[tbl])) {
@@ -15277,7 +15279,9 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
       const saved = vault[tbl];
       if ((!Array.isArray(cur) || cur.length === 0) && Array.isArray(saved) && saved.length > 0) {
         window.__DIGENARA_BYPASS_GUARD_TABLE__ = tbl;
-        dbStore[tbl] = saved;
+        dbStore[tbl] = tbl === "laporan_bulanan" && typeof hydrateLaporanList === "function"
+          ? hydrateLaporanList(saved)
+          : saved;
         window.__DIGENARA_BYPASS_GUARD_TABLE__ = "";
         restoredAny = true;
       }
@@ -15293,9 +15297,12 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
     const internalTables = {};
 
     GUARDED_TABLES.forEach((tbl) => {
-      const initialArr = Array.isArray(dbStore[tbl]) && dbStore[tbl].length > 0
+      let initialArr = Array.isArray(dbStore[tbl]) && dbStore[tbl].length > 0
         ? dbStore[tbl]
         : (Array.isArray(vault[tbl]) ? vault[tbl] : []);
+      if (tbl === "laporan_bulanan" && typeof hydrateLaporanList === "function") {
+        initialArr = hydrateLaporanList(initialArr);
+      }
       internalTables[tbl] = initialArr;
 
       Object.defineProperty(dbStore, tbl, {
@@ -15309,25 +15316,29 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
           const prevArr = Array.isArray(internalTables[tbl]) ? internalTables[tbl] : [];
 
           if (window.__DIGENARA_BYPASS_GUARD_TABLE__ === tbl || window.__DIGENARA_ALLOW_EMPTY_SET__ === tbl) {
-            internalTables[tbl] = nextVal;
+            internalTables[tbl] = tbl === "laporan_bulanan" && typeof hydrateLaporanList === "function"
+              ? hydrateLaporanList(nextVal)
+              : nextVal;
             if (nextVal.length > 0) scheduleSaveDbVault();
             return;
           }
 
-          // 1. Blokir penghapusan massal (overwrite menjadi array kosong []) saat sebelumnya ada data valid
           if (nextVal.length === 0 && prevArr.length > 0) {
             return;
           }
 
-          // 2. Untuk dokumentasi_kegiatan, selalu gunakan penggabungan anti-wipe
           if (tbl === "dokumentasi_kegiatan" && typeof window.mergeDokumentasiRecords === "function") {
             internalTables[tbl] = window.mergeDokumentasiRecords(nextVal, prevArr);
             scheduleSaveDbVault();
             return;
           }
 
-          // 3. Jika sinkronisasi latar belakang mengembalikan sebagian kecil data (drop > 70% dari >= 5 baris),
-          //    gabungkan berdasarkan ID agar data lama tidak hilang mendadak
+          if (tbl === "laporan_bulanan" && typeof hydrateLaporanList === "function") {
+            internalTables[tbl] = hydrateLaporanList(mergeRecordsById(nextVal, prevArr));
+            scheduleSaveDbVault();
+            return;
+          }
+
           if (prevArr.length >= 5 && nextVal.length > 0 && nextVal.length < Math.floor(prevArr.length * 0.3)) {
             internalTables[tbl] = mergeRecordsById(nextVal, prevArr);
             scheduleSaveDbVault();
@@ -15350,7 +15361,6 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
   if (typeof saveLocalDb === "function" && !saveLocalDb.__DIGENARA_WRAPPED__) {
     const origSaveLocalDb = saveLocalDb;
     const wrappedSaveLocalDb = function patchedSaveLocalDb() {
-      // Jangan pernah menimpa localStorage dengan dbStore kosong jika Vault memiliki data
       restoreMissingTablesFromVault();
       scheduleSaveDbVault();
       return origSaveLocalDb.apply(this, arguments);
@@ -15387,6 +15397,593 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
     const base = String(kelasAmpu || "Semua Jenjang").replace(/\s*\[Asal:\s*[^\]]+\]/gi, "").trim() || "Semua Jenjang";
     const asal = String(daerahAsal || "").trim();
     return asal ? `${base} [Asal: ${asal}]` : base;
+  }
+
+  // --------------------------------------------------------------------------
+  // 0C. PERSISTENSI DRAFT PERTEMUAN MANUAL PADA LAPORAN KEGIATAN USER
+  // --------------------------------------------------------------------------
+  function loadLaporanManualStore() {
+    try {
+      const raw = localStorage.getItem(LAPORAN_MANUAL_CACHE_KEY) || sessionStorage.getItem(LAPORAN_MANUAL_CACHE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function saveLaporanManualStore(map) {
+    try {
+      const serialized = JSON.stringify(map || {});
+      localStorage.setItem(LAPORAN_MANUAL_CACHE_KEY, serialized);
+      try { sessionStorage.setItem(LAPORAN_MANUAL_CACHE_KEY, serialized); } catch (e) {}
+    } catch (e) {}
+  }
+
+  function getLaporanPeriodKey(kelompokId, tahun, bulan) {
+    return `${String(kelompokId || "")}::${Number(tahun) || 0}::${Number(bulan) || 0}`;
+  }
+
+  function extractPertemuanFieldsFromRecord(rec) {
+    if (!rec || typeof rec !== "object") return {};
+    const out = {};
+    Object.keys(rec).forEach((k) => {
+      const lk = k.toLowerCase();
+      if (
+        lk.includes("pertemuan") ||
+        lk.includes("caberawit") ||
+        lk.includes("praremaja") ||
+        lk.includes("remaja") ||
+        lk.includes("pranikah") ||
+        lk.includes("mandiri") ||
+        lk === "detail_pertemuan" ||
+        lk === "pertemuan_manual"
+      ) {
+        if (rec[k] !== undefined && rec[k] !== null && rec[k] !== "") {
+          out[k] = rec[k];
+        }
+      }
+    });
+    return out;
+  }
+
+  function buildLaporanManualFromLogsMap() {
+    const byPeriod = {};
+    const logs = typeof dbStore !== "undefined" && Array.isArray(dbStore.log_aktivitas) ? dbStore.log_aktivitas : [];
+    const sorted = [...logs].sort(
+      (a, b) => new Date((a && a.created_at) || 0).getTime() - new Date((b && b.created_at) || 0).getTime()
+    );
+
+    sorted.forEach((l) => {
+      if (!l || !l.detail) return;
+      const detail = String(l.detail || "");
+      if (!detail.startsWith("LAP_MANUAL::")) return;
+      const parts = detail.split("::");
+      if (parts.length < 5) return;
+      const kelId = String(parts[1] || "").trim();
+      const tahun = Number(parts[2] || 0);
+      const bulan = Number(parts[3] || 0);
+      const jsonStr = parts.slice(4).join("::");
+      if (!kelId || !tahun || !bulan || !jsonStr) return;
+      try {
+        const parsed = JSON.parse(jsonStr);
+        if (parsed && typeof parsed === "object") {
+          byPeriod[getLaporanPeriodKey(kelId, tahun, bulan)] = parsed;
+        }
+      } catch (e) {}
+    });
+
+    return byPeriod;
+  }
+
+  function hasNonZeroPertemuanValue(val) {
+    if (val === null || val === undefined || val === "") return false;
+    if (typeof val === "number") return val > 0;
+    if (typeof val === "string") {
+      const num = Number(val);
+      if (!isNaN(num)) return num > 0;
+      return val.trim().length > 0 && val.trim() !== "{}" && val.trim() !== "[]";
+    }
+    if (typeof val === "object") {
+      return Object.values(val).some((v) => hasNonZeroPertemuanValue(v));
+    }
+    return false;
+  }
+
+  function hydrateLaporanList(rawList) {
+    const storeMap = loadLaporanManualStore();
+    const logMap = buildLaporanManualFromLogsMap();
+    const mergedKeys = new Set([...Object.keys(storeMap), ...Object.keys(logMap)]);
+    const list = Array.isArray(rawList) ? rawList : [];
+    const seenPeriods = new Set();
+
+    const hydrated = list.map((row) => {
+      if (!row || typeof row !== "object") return row;
+      const kelId = row.kelompok_id || "";
+      const tahun = Number(row.tahun || 0);
+      const bulan = Number(row.bulan || 0);
+      const pKey = getLaporanPeriodKey(kelId, tahun, bulan);
+      if (kelId && tahun && bulan) seenPeriods.add(pKey);
+
+      const savedSnap = {
+        ...(logMap[pKey] || {}),
+        ...(storeMap[pKey] || {}),
+        ...(row.id && storeMap[`id::${String(row.id)}`] ? storeMap[`id::${String(row.id)}`] : {})
+      };
+      const savedFields = savedSnap.fields && typeof savedSnap.fields === "object" ? savedSnap.fields : {};
+      const nextRow = { ...row };
+
+      Object.keys(savedFields).forEach((fk) => {
+        const savedVal = savedFields[fk];
+        const curVal = nextRow[fk];
+        if (!hasNonZeroPertemuanValue(curVal) && savedVal !== undefined && savedVal !== null && savedVal !== "") {
+          nextRow[fk] = savedVal;
+        }
+      });
+
+      if (savedSnap.domInputs && Array.isArray(savedSnap.domInputs) && savedSnap.domInputs.length > 0) {
+        nextRow.__manual_pertemuan_snapshot = savedSnap;
+      }
+      return nextRow;
+    });
+
+    mergedKeys.forEach((k) => {
+      if (k.startsWith("id::") || seenPeriods.has(k)) return;
+      const snap = storeMap[k] || logMap[k];
+      if (!snap || !snap.kelompok_id || !snap.tahun || !snap.bulan) return;
+      const fields = snap.fields && typeof snap.fields === "object" ? snap.fields : {};
+      const hasAnySavedData =
+        Object.values(fields).some((v) => hasNonZeroPertemuanValue(v)) ||
+        (Array.isArray(snap.domInputs) && snap.domInputs.some((inp) => hasNonZeroPertemuanValue(inp.value)));
+      if (!hasAnySavedData) return;
+
+      hydrated.push({
+        id: snap.id || `draft_lap_${snap.kelompok_id}_${snap.tahun}_${snap.bulan}`,
+        kelompok_id: snap.kelompok_id,
+        tahun: Number(snap.tahun),
+        bulan: Number(snap.bulan),
+        status: snap.status || "draft",
+        ...fields,
+        __manual_pertemuan_snapshot: snap,
+        updated_at: snap.updated_at || new Date().toISOString()
+      });
+    });
+
+    return hydrated;
+  }
+
+  if (typeof dbStore !== "undefined" && Array.isArray(dbStore.laporan_bulanan)) {
+    dbStore.laporan_bulanan = hydrateLaporanList(dbStore.laporan_bulanan);
+  }
+
+  function isCurrentlyOnLaporanView() {
+    if (typeof appState !== "undefined" && appState.activeTab) {
+      const tab = String(appState.activeTab).toLowerCase();
+      if (tab.includes("laporan")) return true;
+    }
+    const headings = Array.from(document.querySelectorAll("h1, h2, h3"));
+    return headings.some((h) => {
+      const txt = (h.textContent || "").toLowerCase();
+      return txt.includes("laporan kegiatan") || txt.includes("laporan bulanan");
+    });
+  }
+
+  function getLaporanContainerElement() {
+    const main = document.querySelector("main") || document.getElementById("app") || document.body;
+    if (!main) return null;
+    const forms = Array.from(main.querySelectorAll("form"));
+    const lapForm = forms.find((f) => {
+      const t = (f.textContent || "").toLowerCase();
+      return t.includes("pertemuan") || t.includes("simpan draft") || t.includes("kirim laporan");
+    });
+    return lapForm || main;
+  }
+
+  function getInputContextLabel(inp) {
+    if (!inp) return "";
+    if (inp.id) {
+      try {
+        const lbl = document.querySelector(`label[for="${CSS.escape ? CSS.escape(inp.id) : inp.id}"]`);
+        if (lbl && lbl.textContent) return lbl.textContent.trim();
+      } catch (e) {}
+    }
+    const row = inp.closest("tr, .grid, .flex, div");
+    if (row) {
+      const txt = (row.textContent || "").replace(/\s+/g, " ").trim();
+      if (txt.length <= 140) return txt;
+    }
+    return inp.getAttribute("placeholder") || inp.getAttribute("aria-label") || "";
+  }
+
+  function collectLaporanDomInputs() {
+    if (!isCurrentlyOnLaporanView()) return [];
+    const container = getLaporanContainerElement();
+    if (!container) return [];
+    const inputs = Array.from(container.querySelectorAll("input, select, textarea"));
+    const captured = [];
+
+    inputs.forEach((el, idx) => {
+      const tag = el.tagName.toLowerCase();
+      const type = String(el.type || "").toLowerCase();
+      if (type === "file" || type === "hidden" || type === "submit" || type === "button") return;
+
+      const id = el.id || "";
+      const name = el.name || "";
+      const dataJenjang = el.getAttribute("data-jenjang") || el.dataset.jenjang || "";
+      const dataField = el.getAttribute("data-field") || el.dataset.field || "";
+      const ctxLabel = getInputContextLabel(el);
+      const combinedMeta = `${id} ${name} ${dataJenjang} ${dataField} ${ctxLabel}`.toLowerCase();
+
+      const isRelevant =
+        combinedMeta.includes("pertemuan") ||
+        combinedMeta.includes("caberawit") ||
+        combinedMeta.includes("praremaja") ||
+        combinedMeta.includes("remaja") ||
+        combinedMeta.includes("pranikah") ||
+        combinedMeta.includes("mandiri") ||
+        combinedMeta.includes("materi") ||
+        combinedMeta.includes("kendala") ||
+        combinedMeta.includes("evaluasi") ||
+        combinedMeta.includes("usulan") ||
+        combinedMeta.includes("catatan") ||
+        (tag === "input" && type === "number");
+
+      if (!isRelevant) return;
+
+      captured.push({
+        idx,
+        tag,
+        type,
+        id,
+        name,
+        dataJenjang,
+        dataField,
+        ctxLabel: ctxLabel.slice(0, 120),
+        isPertemuan:
+          combinedMeta.includes("pertemuan") ||
+          (tag === "input" && type === "number" && !combinedMeta.includes("tahun") && !combinedMeta.includes("bulan")),
+        value: el.value
+      });
+    });
+
+    return captured;
+  }
+
+  function mapDomInputsToFields(domInputs) {
+    const fields = {};
+    (Array.isArray(domInputs) ? domInputs : []).forEach((item) => {
+      if (!item || !item.isPertemuan) return;
+      const meta = `${item.id} ${item.name} ${item.dataJenjang} ${item.dataField} ${item.ctxLabel}`.toLowerCase();
+      const numVal = item.value === "" ? "" : (isNaN(Number(item.value)) ? item.value : Number(item.value));
+
+      if (item.id) fields[item.id] = numVal;
+      if (item.name) fields[item.name] = numVal;
+
+      if (meta.includes("caberawit")) {
+        fields.pertemuan_caberawit = numVal;
+      } else if (meta.includes("praremaja")) {
+        fields.pertemuan_praremaja = numVal;
+      } else if (meta.includes("remaja") && !meta.includes("praremaja")) {
+        fields.pertemuan_remaja = numVal;
+      } else if (meta.includes("pranikah") || meta.includes("mandiri")) {
+        fields.pertemuan_pranikah = numVal;
+      } else if (meta.includes("total") || meta.includes("jumlah")) {
+        fields.jumlah_pertemuan = numVal;
+      }
+    });
+    return fields;
+  }
+
+  async function syncLaporanManualSnapshotToServer(snapshot) {
+    if (
+      !snapshot ||
+      typeof isLiveSupabase === "undefined" ||
+      !isLiveSupabase ||
+      typeof supabaseClient === "undefined" ||
+      !supabaseClient ||
+      (typeof appState !== "undefined" && appState.isOfflineMode)
+    ) {
+      return;
+    }
+    try {
+      const uid = snapshot.kelompok_id;
+      const uname =
+        (appState.currentUser && (appState.currentUser.nama_kelompok || appState.currentUser.username)) || "Kelompok";
+      const compactSnap = {
+        id: snapshot.id || "",
+        kelompok_id: uid,
+        tahun: snapshot.tahun,
+        bulan: snapshot.bulan,
+        status: snapshot.status || "draft",
+        fields: snapshot.fields || {},
+        domInputs: (snapshot.domInputs || []).filter((d) => d.isPertemuan),
+        updated_at: snapshot.updated_at || new Date().toISOString()
+      };
+      const entry = {
+        id: typeof generateUUID === "function" ? generateUUID() : `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        user_id: uid,
+        user_name: uname,
+        aksi: "Draft Pertemuan Laporan",
+        detail: `LAP_MANUAL::${uid}::${snapshot.tahun}::${snapshot.bulan}::${JSON.stringify(compactSnap)}`,
+        created_at: new Date().toISOString()
+      };
+      if (typeof dbStore !== "undefined" && Array.isArray(dbStore.log_aktivitas)) {
+        dbStore.log_aktivitas.unshift(entry);
+      }
+      await supabaseClient.from("log_aktivitas").insert(entry);
+    } catch (e) {}
+  }
+
+  function persistCurrentLaporanDraftSnapshot(options = {}) {
+    if (typeof appState === "undefined" || !appState.currentUser || appState.currentUser.role !== "user") return null;
+    const uid = String(appState.currentUser.id || "");
+    const tahun = Number(options.tahun || appState.selectedYear || new Date().getFullYear());
+    const bulan = Number(options.bulan || appState.selectedMonth || (new Date().getMonth() + 1));
+    if (!uid || !tahun || !bulan) return null;
+
+    const pKey = getLaporanPeriodKey(uid, tahun, bulan);
+    const storeMap = loadLaporanManualStore();
+    const prevSnap = storeMap[pKey] || {};
+
+    const domInputs = collectLaporanDomInputs();
+    const domFields = mapDomInputsToFields(domInputs);
+    const recordFields = extractPertemuanFieldsFromRecord(options.record || {});
+
+    const existingRow = (typeof dbStore !== "undefined" && Array.isArray(dbStore.laporan_bulanan))
+      ? dbStore.laporan_bulanan.find(
+          (r) => r && String(r.kelompok_id) === uid && Number(r.tahun) === tahun && Number(r.bulan) === bulan
+        )
+      : null;
+    const existingRowFields = extractPertemuanFieldsFromRecord(existingRow || {});
+
+    const mergedFields = {
+      ...(prevSnap.fields || {}),
+      ...existingRowFields,
+      ...recordFields,
+      ...domFields
+    };
+
+    const nextSnap = {
+      id: (options.record && options.record.id) || (existingRow && existingRow.id) || prevSnap.id || "",
+      kelompok_id: uid,
+      tahun,
+      bulan,
+      status: options.status || (options.record && options.record.status) || (existingRow && existingRow.status) || "draft",
+      fields: mergedFields,
+      domInputs: domInputs.length > 0 ? domInputs : (prevSnap.domInputs || []),
+      updated_at: new Date().toISOString()
+    };
+
+    storeMap[pKey] = nextSnap;
+    if (nextSnap.id) {
+      storeMap[`id::${String(nextSnap.id)}`] = nextSnap;
+    }
+    saveLaporanManualStore(storeMap);
+
+    if (typeof dbStore !== "undefined" && Array.isArray(dbStore.laporan_bulanan)) {
+      const idx = dbStore.laporan_bulanan.findIndex(
+        (r) => r && String(r.kelompok_id) === uid && Number(r.tahun) === tahun && Number(r.bulan) === bulan
+      );
+      if (idx !== -1) {
+        dbStore.laporan_bulanan[idx] = {
+          ...dbStore.laporan_bulanan[idx],
+          ...mergedFields,
+          status: nextSnap.status,
+          __manual_pertemuan_snapshot: nextSnap
+        };
+      } else if (options.explicitSave) {
+        dbStore.laporan_bulanan = [
+          ...dbStore.laporan_bulanan,
+          {
+            id: nextSnap.id || `draft_lap_${uid}_${tahun}_${bulan}`,
+            kelompok_id: uid,
+            tahun,
+            bulan,
+            status: nextSnap.status,
+            ...mergedFields,
+            __manual_pertemuan_snapshot: nextSnap,
+            created_at: nextSnap.updated_at,
+            updated_at: nextSnap.updated_at
+          }
+        ];
+      }
+      scheduleSaveDbVault();
+    }
+
+    if (options.syncToServer) {
+      syncLaporanManualSnapshotToServer(nextSnap);
+    }
+
+    return nextSnap;
+  }
+
+  let restoringLaporanDomLock = false;
+
+  function ensureLaporanManualInputsRestored() {
+    if (restoringLaporanDomLock) return;
+    if (typeof appState === "undefined" || !appState.currentUser || appState.currentUser.role !== "user") return;
+    if (!isCurrentlyOnLaporanView()) return;
+
+    const uid = String(appState.currentUser.id || "");
+    const tahun = Number(appState.selectedYear || new Date().getFullYear());
+    const bulan = Number(appState.selectedMonth || (new Date().getMonth() + 1));
+    const pKey = getLaporanPeriodKey(uid, tahun, bulan);
+
+    const storeMap = loadLaporanManualStore();
+    const logMap = buildLaporanManualFromLogsMap();
+    const snap = storeMap[pKey] || logMap[pKey];
+    if (!snap) return;
+
+    const container = getLaporanContainerElement();
+    if (!container) return;
+
+    const activeEl = document.activeElement;
+    const allInputs = Array.from(container.querySelectorAll("input, select, textarea")).filter((el) => {
+      const t = String(el.type || "").toLowerCase();
+      return t !== "file" && t !== "hidden" && t !== "submit" && t !== "button";
+    });
+    if (allInputs.length === 0) return;
+
+    const savedDomInputs = Array.isArray(snap.domInputs) ? snap.domInputs : [];
+    const savedFields = snap.fields && typeof snap.fields === "object" ? snap.fields : {};
+
+    restoringLaporanDomLock = true;
+    let restoredCount = 0;
+
+    try {
+      allInputs.forEach((el, domIdx) => {
+        if (el === activeEl) return;
+
+        const id = el.id || "";
+        const name = el.name || "";
+        const dataJenjang = el.getAttribute("data-jenjang") || el.dataset.jenjang || "";
+        const dataField = el.getAttribute("data-field") || el.dataset.field || "";
+        const ctxLabel = getInputContextLabel(el);
+        const meta = `${id} ${name} ${dataJenjang} ${dataField} ${ctxLabel}`.toLowerCase();
+
+        const isPertemuanInput =
+          meta.includes("pertemuan") ||
+          (el.tagName.toLowerCase() === "input" &&
+            String(el.type || "").toLowerCase() === "number" &&
+            !meta.includes("tahun") &&
+            !meta.includes("bulan"));
+
+        if (!isPertemuanInput) return;
+
+        let targetVal = undefined;
+
+        if (id && savedFields[id] !== undefined) {
+          targetVal = savedFields[id];
+        } else if (name && savedFields[name] !== undefined) {
+          targetVal = savedFields[name];
+        } else {
+          const matchedSaved =
+            savedDomInputs.find((s) => s.isPertemuan && id && s.id === id) ||
+            savedDomInputs.find((s) => s.isPertemuan && name && s.name === name) ||
+            savedDomInputs.find((s) => s.isPertemuan && ctxLabel && s.ctxLabel && s.ctxLabel === ctxLabel.slice(0, 120)) ||
+            savedDomInputs.find((s) => s.isPertemuan && s.idx === domIdx);
+
+          if (matchedSaved && matchedSaved.value !== undefined) {
+            targetVal = matchedSaved.value;
+          } else if (meta.includes("caberawit") && savedFields.pertemuan_caberawit !== undefined) {
+            targetVal = savedFields.pertemuan_caberawit;
+          } else if (meta.includes("praremaja") && savedFields.pertemuan_praremaja !== undefined) {
+            targetVal = savedFields.pertemuan_praremaja;
+          } else if (meta.includes("remaja") && !meta.includes("praremaja") && savedFields.pertemuan_remaja !== undefined) {
+            targetVal = savedFields.pertemuan_remaja;
+          } else if ((meta.includes("pranikah") || meta.includes("mandiri")) && savedFields.pertemuan_pranikah !== undefined) {
+            targetVal = savedFields.pertemuan_pranikah;
+          } else if ((meta.includes("total") || meta.includes("jumlah")) && savedFields.jumlah_pertemuan !== undefined) {
+            targetVal = savedFields.jumlah_pertemuan;
+          }
+        }
+
+        if (targetVal === undefined || targetVal === null || targetVal === "") return;
+
+        const curStr = String(el.value || "").trim();
+        const targetStr = String(targetVal).trim();
+
+        if ((curStr === "" || curStr === "0") && targetStr !== "" && targetStr !== "0") {
+          el.value = targetStr;
+          try {
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+          } catch (evErr) {}
+          restoredCount++;
+        }
+      });
+
+      if (restoredCount > 0 && !container.querySelector("[data-digenara-draft-badge]")) {
+        const badge = document.createElement("div");
+        badge.setAttribute("data-digenara-draft-badge", "1");
+        badge.className =
+          "mt-2 mb-2 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px] font-bold inline-flex items-center gap-1.5";
+        badge.innerHTML = "✅ <span>Draft jumlah pertemuan manual tersimpan otomatis & dipulihkan</span>";
+        container.prepend(badge);
+      }
+    } finally {
+      setTimeout(() => {
+        restoringLaporanDomLock = false;
+      }, 60);
+    }
+  }
+
+  let laporanTypingTimer = null;
+  document.addEventListener(
+    "input",
+    () => {
+      if (restoringLaporanDomLock) return;
+      if (!isCurrentlyOnLaporanView()) return;
+      if (laporanTypingTimer) clearTimeout(laporanTypingTimer);
+      laporanTypingTimer = setTimeout(() => {
+        persistCurrentLaporanDraftSnapshot({ explicitSave: false, syncToServer: false });
+      }, 300);
+    },
+    true
+  );
+
+  document.addEventListener(
+    "click",
+    (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest("button, [role='button'], input[type='submit']") : null;
+      if (!btn || !isCurrentlyOnLaporanView()) return;
+      const btnText = (btn.textContent || btn.value || "").toLowerCase();
+      if (
+        btnText.includes("draft") ||
+        btnText.includes("simpan") ||
+        btnText.includes("kirim") ||
+        btnText.includes("submit")
+      ) {
+        const isFinalSubmit = btnText.includes("kirim") || btnText.includes("submit");
+        const status = isFinalSubmit ? "submitted" : "draft";
+        persistCurrentLaporanDraftSnapshot({
+          status,
+          explicitSave: true,
+          syncToServer: true
+        });
+        setTimeout(() => {
+          persistCurrentLaporanDraftSnapshot({
+            status,
+            explicitSave: true,
+            syncToServer: false
+          });
+        }, 350);
+      }
+    },
+    true
+  );
+
+  document.addEventListener(
+    "submit",
+    () => {
+      if (!isCurrentlyOnLaporanView()) return;
+      persistCurrentLaporanDraftSnapshot({
+        explicitSave: true,
+        syncToServer: true
+      });
+    },
+    true
+  );
+
+  if (typeof resilientSupabaseMutation === "function" && !resilientSupabaseMutation.__DIGENARA_LAP_WRAPPED__) {
+    const origResilientMutation = resilientSupabaseMutation;
+    const wrappedResilientMutation = async function patchedResilientSupabaseMutation(table, action, payload, matchObj) {
+      if (table === "laporan_bulanan" && payload && typeof payload === "object") {
+        persistCurrentLaporanDraftSnapshot({
+          record: payload,
+          tahun: payload.tahun,
+          bulan: payload.bulan,
+          status: payload.status || "draft",
+          explicitSave: true,
+          syncToServer: true
+        });
+      }
+      return origResilientMutation.apply(this, arguments);
+    };
+    wrappedResilientMutation.__DIGENARA_LAP_WRAPPED__ = true;
+    resilientSupabaseMutation = wrappedResilientMutation;
+    window.resilientSupabaseMutation = wrappedResilientMutation;
   }
 
   function getDeletedDokIdsSet() {
@@ -16509,16 +17106,78 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
     } catch (e) {}
   }
 
+  function buildGuruDaerahAsalFromLogsMap() {
+    const byId = {};
+    const byName = {};
+    const logs = typeof dbStore !== "undefined" && Array.isArray(dbStore.log_aktivitas) ? dbStore.log_aktivitas : [];
+    const sorted = [...logs].sort(
+      (a, b) => new Date((a && a.created_at) || 0).getTime() - new Date((b && b.created_at) || 0).getTime()
+    );
+
+    sorted.forEach((l) => {
+      if (!l || !l.detail) return;
+      const aksi = String(l.aksi || "");
+      const detail = String(l.detail || "");
+      if (!aksi.toLowerCase().includes("guru") && !detail.includes("Asal:")) return;
+
+      const asalMatch = detail.match(/Asal:\s*([^•\n\[]+)/i);
+      const asalVal = asalMatch ? asalMatch[1].trim() : "";
+      if (!asalVal || asalVal === "-" || asalVal.toLowerCase() === "null" || asalVal.toLowerCase() === "undefined") {
+        return;
+      }
+
+      const gidMatch = detail.match(/\[GID:([^\]]+)\]/i);
+      if (gidMatch && gidMatch[1]) {
+        byId[gidMatch[1].trim()] = asalVal;
+      }
+
+      const namePart = detail.split(" (")[0].split(" • ")[0].trim().toLowerCase();
+      if (namePart) {
+        if (l.user_id) {
+          byName[`${String(l.user_id)}::${namePart}`] = asalVal;
+        }
+        byName[`*::${namePart}`] = asalVal;
+      }
+    });
+
+    return { byId, byName };
+  }
+
   function hydrateGuruList(rawList) {
     const extraMap = loadGuruExtraCache();
+    const logAsalMaps = buildGuruDaerahAsalFromLogsMap();
+
     return (Array.isArray(rawList) ? rawList : []).map((g) => {
-      const parsed = parseDaerahAsalFromText(g.kelas_ampu);
+      if (!g || typeof g !== "object") return g;
+      const parsedKelas = parseDaerahAsalFromText(g.kelas_ampu);
+      const parsedKet = parseDaerahAsalFromText(g.keterangan || g.catatan || "");
       const cached = extraMap[String(g.id)] || {};
-      const daerahAsal = (g.daerah_asal || parsed.daerahAsal || cached.daerah_asal || "").trim();
+      const nameKey = String(g.nama || "").trim().toLowerCase();
+      const fromLogById = g.id ? logAsalMaps.byId[String(g.id)] : "";
+      const fromLogByKelName = g.kelompok_id && nameKey ? logAsalMaps.byName[`${String(g.kelompok_id)}::${nameKey}`] : "";
+      const fromLogByName = nameKey ? logAsalMaps.byName[`*::${nameKey}`] : "";
+
+      const daerahAsal = (
+        g.daerah_asal ||
+        g.asal_daerah ||
+        g.asal ||
+        parsedKelas.daerahAsal ||
+        parsedKet.daerahAsal ||
+        cached.daerah_asal ||
+        fromLogById ||
+        fromLogByKelName ||
+        fromLogByName ||
+        ""
+      ).trim();
+
+      if (daerahAsal && g.id && cached.daerah_asal !== daerahAsal) {
+        saveGuruExtraMeta(g.id, { daerah_asal: daerahAsal });
+      }
+
       return {
         ...g,
         daerah_asal: daerahAsal,
-        kelas_ampu_clean: parsed.cleanText || "Semua Jenjang"
+        kelas_ampu_clean: parsedKelas.cleanText || "Semua Jenjang"
       };
     });
   }
@@ -16538,25 +17197,23 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
       return;
     }
     try {
-      const { data } = await supabaseClient
-        .from("guru_pengajar")
-        .select("*")
-        .order("created_at", { ascending: false })
-        .limit(1000);
-      if (Array.isArray(data)) {
-        const map = new Map();
-        (dbStore.guru_pengajar || []).forEach((g) => {
-          if (g && g.id) map.set(String(g.id), g);
-        });
-        data.forEach((row) => {
-          if (row && row.id) {
-            const prev = map.get(String(row.id)) || {};
-            map.set(String(row.id), { ...prev, ...row });
-          }
-        });
-        dbStore.guru_pengajar = hydrateGuruList(Array.from(map.values()));
+      const [guruRes, logRes] = await Promise.all([
+        supabaseClient.from("guru_pengajar").select("*").order("created_at", { ascending: false }).limit(1000),
+        supabaseClient.from("log_aktivitas").select("*").ilike("aksi", "%Guru%").order("created_at", { ascending: false }).limit(500)
+      ]);
+
+      if (logRes && Array.isArray(logRes.data) && logRes.data.length > 0) {
+        dbStore.log_aktivitas = mergeRecordsById(logRes.data, dbStore.log_aktivitas || []).slice(0, 300);
+      }
+
+      if (guruRes && Array.isArray(guruRes.data)) {
+        const merged = mergeRecordsById(guruRes.data, dbStore.guru_pengajar || []);
+        dbStore.guru_pengajar = hydrateGuruList(merged);
+        saveDbVaultNow();
         if (typeof saveLocalDb === "function") saveLocalDb();
-        if (!silent && typeof renderApp === "function") renderApp();
+        if (typeof renderApp === "function" && (!silent || (appState.currentUser && appState.currentUser.role === "admin"))) {
+          renderApp();
+        }
       }
     } catch (e) {}
   };
@@ -16621,6 +17278,61 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
     );
   };
 
+  window.openAddGuruModal = function () { openGuruFormModal(""); };
+  window.openEditGuruModal = function (id) { openGuruFormModal(id); };
+
+  async function persistGuruRowProgressive(payload, isEditMode) {
+    if (
+      typeof isLiveSupabase === "undefined" ||
+      !isLiveSupabase ||
+      typeof supabaseClient === "undefined" ||
+      !supabaseClient ||
+      (typeof appState !== "undefined" && appState.isOfflineMode)
+    ) {
+      return;
+    }
+
+    const candidates = [
+      { ...payload },
+      (() => { const p = { ...payload }; delete p.daerah_asal; return p; })(),
+      (() => { const p = { ...payload }; delete p.daerah_asal; delete p.no_hp; return p; })(),
+      (() => { const p = { ...payload }; delete p.daerah_asal; delete p.no_hp; delete p.kelas_ampu; return p; })()
+    ];
+
+    for (const candidate of candidates) {
+      try {
+        if (isEditMode && isValidUuidStr(candidate.id)) {
+          const updateFields = { ...candidate };
+          delete updateFields.id;
+          const upd = await supabaseClient
+            .from("guru_pengajar")
+            .update(updateFields)
+            .eq("id", candidate.id)
+            .select();
+          if (!upd.error && Array.isArray(upd.data) && upd.data.length > 0) {
+            return;
+          }
+        }
+
+        const ups = await supabaseClient
+          .from("guru_pengajar")
+          .upsert(candidate, { onConflict: "id" })
+          .select();
+        if (!ups.error && Array.isArray(ups.data) && ups.data.length > 0) {
+          return;
+        }
+
+        const ins = await supabaseClient
+          .from("guru_pengajar")
+          .insert(candidate)
+          .select();
+        if (!ins.error && Array.isArray(ins.data) && ins.data.length > 0) {
+          return;
+        }
+      } catch (e) {}
+    }
+  }
+
   window.handleSaveGuruModal = async function handleSaveGuruModal(e, editId = "") {
     e.preventDefault();
     if (!appState.currentUser || appState.currentUser.role !== "user") return;
@@ -16673,14 +17385,7 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
 
       saveGuruExtraMeta(guruId, { daerah_asal: daerahAsal, kelas_ampu_clean: kelasRaw });
 
-      if (typeof isLiveSupabase !== "undefined" && isLiveSupabase && typeof supabaseClient !== "undefined" && supabaseClient && !appState.isOfflineMode) {
-        let res = await supabaseClient.from("guru_pengajar").upsert(payloadWithCol, { onConflict: "id" });
-        if (res && res.error) {
-          const payloadWithoutCol = { ...payloadWithCol };
-          delete payloadWithoutCol.daerah_asal;
-          await supabaseClient.from("guru_pengajar").upsert(payloadWithoutCol, { onConflict: "id" });
-        }
-      }
+      await persistGuruRowProgressive(payloadWithCol, Boolean(existing));
 
       const hydratedItem = hydrateGuruList([payloadWithCol])[0];
       const others = (dbStore.guru_pengajar || []).filter((g) => String(g.id) !== String(guruId));
@@ -16689,9 +17394,9 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
       if (typeof saveLocalDb === "function") saveLocalDb();
 
       if (typeof closeModal === "function") closeModal();
-      if (typeof showToast === "function") showToast("Profil Guru Pengajar / MT berhasil disimpan!", "success");
+      if (typeof showToast === "function") showToast("Profil Guru Pengajar / MT & Daerah Asal berhasil disimpan!", "success");
       if (typeof logActivity === "function") {
-        logActivity("Simpan Profil Guru/MT", `${nama} (${kategori}) • Asal: ${daerahAsal || "-"} • Kelas: ${kelasRaw}`);
+        logActivity("Simpan Profil Guru/MT", `${nama} (${kategori}) • Asal: ${daerahAsal || "-"} • Kelas: ${kelasRaw} [GID:${guruId}]`);
       }
       if (typeof renderApp === "function") renderApp();
     } catch (err) {
@@ -16755,7 +17460,7 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
                   <div class="min-w-0">
                     <div class="font-extrabold text-slate-900 text-sm truncate">${safeEsc(g.nama)}</div>
                     <span class="inline-block mt-0.5 px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 text-[10px] font-bold">${safeEsc(g.kategori || "Guru Pengajar")}</span>
-                    <div class="text-xs text-slate-600 mt-1">🌍 Asal: <strong>${safeEsc(g.daerah_asal || "-")}</strong></div>
+                    <div class="text-xs text-slate-700 mt-1">🌍 Daerah Asal: <strong class="${g.daerah_asal ? "text-emerald-900" : "text-amber-700"}">${safeEsc(g.daerah_asal || "Belum diisi (klik Edit)")}</strong></div>
                     <div class="text-[11px] text-slate-500">📚 Kelas: ${safeEsc(g.kelas_ampu_clean || "Semua Jenjang")}</div>
                   </div>
                 </div>
@@ -16872,6 +17577,11 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
   };
 
   window.renderAdminGuruSection = function renderAdminGuruSection() {
+    if (!window.__guruInitialSyncDone && typeof syncAllGuruFromServer === "function") {
+      window.__guruInitialSyncDone = true;
+      setTimeout(() => syncAllGuruFromServer(true), 220);
+    }
+
     const list = getFilteredGuruList();
     return `
       <div class="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
@@ -16916,8 +17626,13 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
                   <div class="min-w-0">
                     <div class="font-extrabold text-slate-900 text-sm truncate">${safeEsc(g.nama)}</div>
                     <span class="inline-block mt-0.5 px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 text-[10px] font-bold">${safeEsc(g.kategori || "Guru Pengajar")}</span>
-                    <div class="text-xs text-slate-700 mt-1">🌍 Daerah Asal: <strong>${safeEsc(g.daerah_asal || "-")}</strong></div>
-                    <div class="text-[11px] text-slate-600">📍 ${safeEsc(kel)}${desa ? ` (${safeEsc(desa)})` : ""}</div>
+                    <div class="text-xs text-slate-700 mt-1.5">
+                      🌍 Daerah Asal:
+                      ${g.daerah_asal
+                        ? `<strong class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-950">${safeEsc(g.daerah_asal)}</strong>`
+                        : `<span class="text-slate-400 italic">Belum diisi kelompok</span>`}
+                    </div>
+                    <div class="text-[11px] text-slate-600 mt-1">📍 ${safeEsc(kel)}${desa ? ` (${safeEsc(desa)})` : ""}</div>
                     <div class="text-[11px] text-slate-500">📚 Kelas: ${safeEsc(g.kelas_ampu_clean || "Semua Jenjang")}</div>
                   </div>
                 </div>
@@ -16929,6 +17644,13 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
     `;
   };
 
+  if (typeof renderUserGuruTab === "function") {
+    window.renderUserGuruTab = renderUserGuruSection;
+  }
+  if (typeof renderAdminGuruTab === "function") {
+    window.renderAdminGuruTab = renderAdminGuruSection;
+  }
+
   // --------------------------------------------------------------------------
   // 4. LOG AKTIVITAS USER REALTIME DI DASHBOARD DAERAH (ADMIN)
   // --------------------------------------------------------------------------
@@ -16937,7 +17659,10 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
   function formatActivityLogDisplayDetail(l) {
     if (!l) return "-";
     const aksi = String(l.aksi || "");
-    const detail = String(l.detail || "-");
+    const detail = String(l.detail || "-").replace(/\s*\[GID:[^\]]+\]/gi, "").trim();
+    if (aksi === "Draft Pertemuan Laporan" || detail.startsWith("LAP_MANUAL::")) {
+      return "Menyimpan draft jumlah pertemuan manual pada Laporan Kegiatan";
+    }
     if (aksi === "Reaksi Berita") {
       if (detail.startsWith("LIKE::")) return "Menyukai foto berita kegiatan ❤️";
       if (detail.startsWith("UNLIKE::")) return "Membatalkan suka pada berita kegiatan";
@@ -16951,16 +17676,6 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
       return "Menghapus komentar pada berita kegiatan";
     }
     return detail;
-  }
-
-  function ingestRealtimeActivityEntry(entry) {
-    if (!entry || !entry.id) return false;
-    if (seenRealtimeLogIds.has(entry.id)) return false;
-    seenRealtimeLogIds.add(entry.id);
-    if (!Array.isArray(dbStore.log_aktivitas)) dbStore.log_aktivitas = [];
-    dbStore.log_aktivitas.unshift(entry);
-    dbStore.log_aktivitas = dbStore.log_aktivitas.slice(0, 120);
-    return true;
   }
 
   window.renderAdminRealtimeActivitySection = function renderAdminRealtimeActivitySection() {
@@ -17003,30 +17718,41 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
     `;
   };
 
-  function refreshAdminActivityLogDOM() {
-    if (!appState.currentUser || appState.currentUser.role !== "admin" || appState.activeTab !== "dashboard") return;
-    const feedEl = document.getElementById("adminRealtimeLogFeed");
-    if (!feedEl) return;
-    const logs = (dbStore.log_aktivitas || []).slice(0, 30);
-    feedEl.innerHTML = logs.length === 0
-      ? `<div class="p-6 text-center text-xs text-slate-400">Belum ada catatan aktivitas user.</div>`
-      : logs.map((l) => `
-          <div class="px-3.5 py-2.5 flex items-start justify-between gap-3 hover:bg-white transition">
-            <div class="min-w-0">
-              <div class="flex flex-wrap items-center gap-1.5">
-                <span class="font-extrabold text-xs text-slate-900">${safeEsc(l.user_name || "User")}</span>
-                <span class="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 text-[10px] font-bold">${safeEsc(l.aksi || "Aktivitas")}</span>
-              </div>
-              <div class="text-xs text-slate-600 mt-0.5 break-words">${safeEsc(formatActivityLogDisplayDetail(l))}</div>
-            </div>
-            <span class="text-[11px] font-semibold text-slate-400 shrink-0">${typeof formatRelativeTimeWIB === "function" ? formatRelativeTimeWIB(l.created_at) : ""}</span>
-          </div>
-        `).join("");
-  }
-
   // --------------------------------------------------------------------------
   // 5. INTEGRASI KE BERANDA KELOMPOK & DASHBOARD DAERAH (ADMIN)
   // --------------------------------------------------------------------------
+  function injectOrReplaceGuruSectionInHtml(html, newSectionHtml, markerText) {
+    if (html.includes(markerText)) return html;
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(`<div id="__dg_guru_root">${html}</div>`, "text/html");
+      const root = doc.getElementById("__dg_guru_root");
+      if (root) {
+        const headings = Array.from(root.querySelectorAll("h1, h2, h3, h4, div"));
+        const targetHeading = headings.find((el) => {
+          if (el.children.length > 3) return false;
+          const txt = (el.textContent || "").trim();
+          return (
+            txt.includes("Guru Pengajar") ||
+            txt.includes("Mubaligh Tugasan")
+          );
+        });
+
+        if (targetHeading) {
+          const cardWrapper =
+            targetHeading.closest(".bg-white.rounded-2xl, .rounded-2xl.border, section, article") ||
+            targetHeading.parentElement;
+          if (cardWrapper && cardWrapper !== root) {
+            cardWrapper.outerHTML = newSectionHtml;
+            return root.innerHTML;
+          }
+        }
+      }
+    } catch (e) {}
+
+    return `${html}<div class="mt-5">${newSectionHtml}</div>`;
+  }
+
   function injectOrReplaceBeritaInHtml(html) {
     if (typeof renderBeritaKegiatanSection !== "function") return html;
     if (html.includes('data-digenara-ig-feed="1"')) return html;
@@ -17091,8 +17817,12 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
     const origRenderUserDashboard = renderUserDashboard;
     renderUserDashboard = function patchedRenderUserDashboard() {
       let html = origRenderUserDashboard.apply(this, arguments);
-      if (typeof renderUserGuruSection === "function" && !html.includes("Profil Guru Pengajar & Mubaligh Tugasan (MT)")) {
-        html += `<div class="mt-5">${renderUserGuruSection()}</div>`;
+      if (typeof renderUserGuruSection === "function") {
+        html = injectOrReplaceGuruSectionInHtml(
+          html,
+          renderUserGuruSection(),
+          "Profil Guru Pengajar & Mubaligh Tugasan (MT)"
+        );
       }
       html = injectOrReplaceBeritaInHtml(html);
       return html;
@@ -17105,9 +17835,20 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
     renderApp = function patchedRenderApp() {
       const res = origRenderApp.apply(this, arguments);
       ensureLiveBeritaFeedInDom();
+      setTimeout(ensureLaporanManualInputsRestored, 15);
       return res;
     };
     window.renderApp = renderApp;
+  }
+
+  if (typeof renderUserLaporanTab === "function") {
+    const origRenderUserLaporanTab = renderUserLaporanTab;
+    renderUserLaporanTab = function patchedRenderUserLaporanTab() {
+      const html = origRenderUserLaporanTab.apply(this, arguments);
+      setTimeout(ensureLaporanManualInputsRestored, 15);
+      return html;
+    };
+    window.renderUserLaporanTab = renderUserLaporanTab;
   }
 
   if (typeof renderAdminDashboard === "function") {
@@ -17133,8 +17874,12 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
       if (!html.includes("Proteksi Anti-Reset Aktif")) {
         html += guardBanner;
       }
-      if (typeof renderAdminGuruSection === "function" && !html.includes("Viewer Data Guru Pengajar & MT")) {
-        html += `<div class="mt-5">${renderAdminGuruSection()}</div>`;
+      if (typeof renderAdminGuruSection === "function") {
+        html = injectOrReplaceGuruSectionInHtml(
+          html,
+          renderAdminGuruSection(),
+          "Viewer Data Guru Pengajar & MT"
+        );
       }
       if (typeof renderAdminRealtimeActivitySection === "function" && !html.includes("Log Aktivitas User Realtime")) {
         html += `<div class="mt-5">${renderAdminRealtimeActivitySection()}</div>`;
@@ -17166,7 +17911,6 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
       }
       const { data, error } = await query;
       if (error) {
-        // Jika kolom orderCol tidak ada di tabel, coba ulang tanpa order
         if (orderCol && String(error.message || "").toLowerCase().includes(orderCol)) {
           return fetchTablePaginatedSafe(tableName, "");
         }
@@ -17199,7 +17943,8 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
       { name: "presensi", order: "created_at" },
       { name: "laporan_bulanan", order: "created_at" },
       { name: "guru_pengajar", order: "created_at" },
-      { name: "dokumentasi_kegiatan", order: "tanggal" }
+      { name: "dokumentasi_kegiatan", order: "tanggal" },
+      { name: "log_aktivitas", order: "created_at" }
     ];
 
     let updatedAny = false;
@@ -17211,6 +17956,14 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
           dbStore[item.name] = window.mergeDokumentasiRecords(rows, cur);
         } else if (item.name === "guru_pengajar") {
           dbStore[item.name] = hydrateGuruList(mergeRecordsById(rows, cur));
+        } else if (item.name === "log_aktivitas") {
+          dbStore[item.name] = mergeRecordsById(rows, cur).slice(0, 300);
+          if (Array.isArray(dbStore.guru_pengajar) && dbStore.guru_pengajar.length > 0) {
+            dbStore.guru_pengajar = hydrateGuruList(dbStore.guru_pengajar);
+          }
+          if (Array.isArray(dbStore.laporan_bulanan) && dbStore.laporan_bulanan.length > 0) {
+            dbStore.laporan_bulanan = hydrateLaporanList(dbStore.laporan_bulanan);
+          }
         } else {
           dbStore[item.name] = mergeRecordsById(rows, cur);
         }
@@ -17232,11 +17985,14 @@ if (typeof window.manualSyncEventQRNow !== 'function') { window.manualSyncEventQ
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       restoreMissingTablesFromVault();
+      ensureLaporanManualInputsRestored();
       if (typeof appState !== "undefined" && appState.currentUser && appState.currentUser.role === "admin") {
         recoverAllAdminTablesSafe(true);
       }
     }
   });
+
+  setTimeout(ensureLaporanManualInputsRestored, 120);
 
   setInterval(() => {
     if (typeof appState !== "undefined" && appState.currentUser && appState.currentUser.role === "admin") {
